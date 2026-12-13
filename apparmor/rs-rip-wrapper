@@ -1,0 +1,8 @@
+# Lets this one program create the user namespace it needs.
+# The app folder's full path is filled in when it is installed (see README).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile rs-rip-wrapper @APP_DIR@/wrapper-lite-rootless flags=(unconfined) {
+  userns,
+}
