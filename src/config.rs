@@ -81,7 +81,7 @@ impl Paths {
 
     /// The country used for searches and for links without one, or "us" like amdl.
     pub fn storefront(&self) -> String {
-        self.config_value("storefront")
+        self.config_value(Setting::Storefront)
             .map(|value| value.to_lowercase())
             .filter(|value| value.len() == 2)
             .unwrap_or_else(|| "us".to_string())
@@ -126,7 +126,7 @@ impl Paths {
         let path = self.app_dir.join("config.yaml").canonicalize().map_err(error)?;
         let mut config = fs::read_to_string(&path).map_err(error)?;
         for (format, folder) in changes {
-            let key = save_dir_key(format).expect("these formats have folders");
+            let key = save_dir_key(format).expect("these formats have folders").key(&config);
             let folder = folder.to_str().ok_or("That folder name is not valid text")?;
             config = replace_value(&config, key, folder);
         }
@@ -138,18 +138,76 @@ impl Paths {
             .map_err(error)
     }
 
-    fn config_value(&self, key: &str) -> Option<String> {
+    fn config_value(&self, setting: Setting) -> Option<String> {
         let config = fs::read_to_string(self.app_dir.join("config.yaml")).ok()?;
-        find_value(&config, key)
+        find_value(&config, setting.key(&config))
     }
 }
 
-fn save_dir_key(format: Format) -> Option<&'static str> {
+/// The amdl settings this app uses. Newer amdl versions group settings in sections, as in
+/// "paths:" then "  alac: ...", where older ones have "alac-save-folder: ..." at the top.
+#[derive(Clone, Copy)]
+enum Setting {
+    Storefront,
+    LosslessFolder,
+    AtmosFolder,
+}
+
+impl Setting {
+    /// Its name in this config: "section.name" for the newer layout.
+    fn key(self, config: &str) -> &'static str {
+        let is_grouped = config.lines().any(|line| matches!(line.trim_end(), "general:" | "paths:" | "media:"));
+        match (self, is_grouped) {
+            (Setting::Storefront, true) => "general.storefront",
+            (Setting::Storefront, false) => "storefront",
+            (Setting::LosslessFolder, true) => "paths.alac",
+            (Setting::LosslessFolder, false) => "alac-save-folder",
+            (Setting::AtmosFolder, true) => "paths.atmos",
+            (Setting::AtmosFolder, false) => "atmos-save-folder",
+        }
+    }
+}
+
+fn save_dir_key(format: Format) -> Option<Setting> {
     match format {
-        Format::Lossless => Some("alac-save-folder"),
-        Format::Atmos => Some("atmos-save-folder"),
+        Format::Lossless => Some(Setting::LosslessFolder),
+        Format::Atmos => Some(Setting::AtmosFolder),
         Format::Video => None,
     }
+}
+
+/// Which line holds a setting, and where its value starts. `key` is "name" for one at the top,
+/// or "section.name" for one inside a section.
+fn find_line(lines: &[&str], key: &str) -> Option<(usize, usize)> {
+    let starts_value = |line: &str, name: &str| {
+        let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+        Some(line.len() - rest.len())
+    };
+    let Some((section, name)) = key.split_once('.') else {
+        return lines.iter().enumerate().find_map(|(at, line)| Some((at, starts_value(line, key)?)));
+    };
+    let start = lines.iter().position(|line| {
+        let rest = line.trim_end().strip_prefix(section).and_then(|l| l.strip_prefix(':'));
+        rest.is_some_and(|rest| rest.trim_start().is_empty() || rest.trim_start().starts_with('#'))
+    })?;
+    let mut indent = None;
+    for (at, line) in lines.iter().enumerate().skip(start + 1) {
+        let text = line.trim_start();
+        if text.trim().is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let spaces = line.len() - text.len();
+        if spaces == 0 {
+            return None; // the next section
+        }
+        // Only the section's own settings, not those of a group inside it.
+        if *indent.get_or_insert(spaces) == spaces
+            && let Some(value) = starts_value(text, name)
+        {
+            return Some((at, spaces + value));
+        }
+    }
+    None
 }
 
 /// A full path, where "~" may stand for the home folder.
@@ -178,27 +236,38 @@ fn check_writable(folder: &Path) -> io::Result<()> {
     fs::remove_file(test)
 }
 
-/// Change a top-level value, keeping its comment and everything around it.
+/// Change a value, keeping its comment and everything around it.
 fn replace_value(config: &str, key: &str, value: &str) -> String {
     let quoted = format!("'{}'", value.replace('\'', "''"));
-    let mut found = false;
-    let mut out = String::with_capacity(config.len() + quoted.len());
-    for line in config.split_inclusive('\n') {
-        let old = line.strip_prefix(key).and_then(|rest| rest.strip_prefix(':'));
-        let Some(old) = old.filter(|_| !found) else {
-            out.push_str(line);
-            continue;
-        };
-        found = true;
-        let comment = &old[old.len() - after_value(old).len()..];
-        out.push_str(&format!("{key}: {quoted}{}", comment.trim_end_matches(['\r', '\n'])));
-        out.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+    let mut lines: Vec<String> = config.split_inclusive('\n').map(str::to_string).collect();
+    let found = find_line(&lines.iter().map(String::as_str).collect::<Vec<_>>(), key);
+    if let Some((at, value_start)) = found {
+        let line = &lines[at];
+        let old = &line[value_start..];
+        let comment = old[old.len() - after_value(old).len()..].trim_end_matches(['\r', '\n']);
+        let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+        lines[at] = format!("{} {quoted}{comment}{ending}", &line[..value_start]);
+        return lines.concat();
     }
-    if !found {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+    let mut out = lines.concat();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    match key.split_once('.') {
+        None => out.push_str(&format!("{key}: {quoted}\n")),
+        Some((section, name)) => {
+            let heading = format!("{section}:");
+            match out.lines().position(|line| line.trim_end() == heading) {
+                // At the start of its section, where it can't end up inside a nested group.
+                Some(at) => {
+                    let mut lines: Vec<&str> = out.split_inclusive('\n').collect();
+                    let new = format!("  {name}: {quoted}\n");
+                    lines.insert(at + 1, &new);
+                    return lines.concat();
+                }
+                None => out.push_str(&format!("{heading}\n  {name}: {quoted}\n")),
+            }
         }
-        out.push_str(&format!("{key}: {quoted}\n"));
     }
     out
 }
@@ -223,12 +292,11 @@ fn after_value(text: &str) -> &str {
     }
 }
 
-/// A top-level `key: value` from config.yaml, without quotes or a trailing comment.
+/// A value from config.yaml, without quotes or a trailing comment. See `find_line` for `key`.
 fn find_value(config: &str, key: &str) -> Option<String> {
-    let value = config
-        .lines()
-        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?
-        .trim();
+    let lines: Vec<&str> = config.lines().collect();
+    let (at, value_start) = find_line(&lines, key)?;
+    let value = lines[at][value_start..].trim();
     let value = match value.chars().next() {
         Some('\'') => {
             let quoted = value[..value.len() - after_value(value).len()].trim_end();
@@ -268,6 +336,30 @@ mod tests {
             "# top\na: {quoted} # note\nb: {quoted} # two\nc: {quoted} # three\nabc: 1\nd: {quoted} # empty\ne: {quoted}\n"
         );
         assert_eq!(new.replace("   #", " #").replace("  #", " #"), expected);
+    }
+
+    #[test]
+    fn grouped_settings() {
+        let config = "general:\n  storefront: \"jp\"   # country\n  proxy: \"\"\n\
+            media:\n  mv:\n    alac: nested\n  alac-max: 1\npaths:   # folders\n\
+            \n  # Save folder for ALAC\n  alac: \"AM-Lossless\"  # ALAC\n  atmos: 'AM-Atmos'\n\
+            metadata:\n  alac: wrong\n";
+        assert_eq!(Setting::Storefront.key(config), "general.storefront");
+        assert_eq!(find_value(config, "general.storefront").as_deref(), Some("jp"));
+        assert_eq!(find_value(config, "paths.alac").as_deref(), Some("AM-Lossless"));
+        assert_eq!(find_value(config, "paths.atmos").as_deref(), Some("AM-Atmos"));
+        assert_eq!(find_value(config, "media.alac"), None, "only the section's own settings");
+        assert_eq!(find_value(config, "alac"), None, "not a top-level one");
+
+        let new = replace_value(config, "paths.alac", "/music/it's");
+        assert!(new.contains("\n  alac: '/music/it''s'  # ALAC\n  atmos: 'AM-Atmos'\n"), "{new}");
+        assert_eq!(new.lines().count(), config.lines().count());
+        let added = replace_value("general:\n  proxy: \"\"\npaths:\n  aac: x\n  mv:\n    max: 1\n", "paths.atmos", "/a");
+        assert_eq!(added, "general:\n  proxy: \"\"\npaths:\n  atmos: '/a'\n  aac: x\n  mv:\n    max: 1\n");
+        assert_eq!(find_value(&added, "paths.atmos").as_deref(), Some("/a"));
+        let section = replace_value("general:\n  proxy: \"\"\n", "paths.alac", "/l");
+        assert_eq!(find_value(&section, "paths.alac").as_deref(), Some("/l"));
+        assert_eq!(Setting::LosslessFolder.key("alac-save-folder: x\n"), "alac-save-folder");
     }
 
     #[test]

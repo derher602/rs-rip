@@ -1,28 +1,100 @@
 # rs-rip
 
 A terminal app for searching Apple Music songs, albums and playlists in
-lossless (ALAC) and Dolby Atmos. This requires and needs an Apple Music subscription.
+lossless (ALAC) and Dolby Atmos.
 
 ## Install
 
-Linux on x86-64, with Rust installed. `app/` must contain `amdl`, `config.yaml`,
-`wrapper-lite-rootless` and `rootfs/`.
+rs-rip is a front end for two other projects, which you build yourself:
+[apple-music-downloader](https://github.com/zhaarey/apple-music-downloader) (`amdl`), which
+downloads, and the `lite` branch of [wrapper](https://github.com/SyngUp/wrapper/tree/lite), a
+small local service that decrypts. Later versions will move to hiro, which doesn't need the
+wrapper.
+
+You need Linux on x86-64, an Apple Music subscription, and these tools: git, Rust
+([rustup.rs](https://rustup.rs)), Go 1.23 or newer ([go.dev/dl](https://go.dev/dl/)), CMake, a C
+compiler, wget and unzip. On Ubuntu or Debian:
+
+```sh
+sudo apt install git build-essential cmake wget unzip
+```
+
+The steps below put the three projects side by side, and `amdl` and the wrapper into `rs-rip/app/`.
+
+**1. rs-rip**
+
+```sh
+git clone https://github.com/derher602/rs-rip.git
+cd rs-rip
+mkdir app
+```
+
+**2. amdl**, from inside `rs-rip`:
+
+```sh
+git clone https://github.com/zhaarey/apple-music-downloader.git ../apple-music-downloader
+(cd ../apple-music-downloader && go build -o amdl .)
+cp ../apple-music-downloader/amdl app/
+cp ../apple-music-downloader/config.yaml.example app/config.yaml
+```
+
+The example config works as it is. Music goes to `app/AM-Lossless` and `app/AM-Atmos` until
+you choose other folders in the app (Ctrl+P).
+
+**3. The wrapper**, from inside `rs-rip`. It is built with Android's NDK, a 725 MB download
+that unpacks to 2.3 GB:
+
+```sh
+git clone -b lite https://github.com/SyngUp/wrapper.git ../wrapper
+cd ../wrapper
+wget https://dl.google.com/android/repository/android-ndk-r23b-linux.zip
+unzip -q android-ndk-r23b-linux.zip && rm android-ndk-r23b-linux.zip
+mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+make -j"$(nproc)"
+cd ../../rs-rip
+cp ../wrapper/wrapper-lite-rootless app/
+cp -r ../wrapper/rootfs app/
+```
+
+`-DCMAKE_POLICY_VERSION_MINIMUM=3.5` is needed with CMake 4, which otherwise refuses a library
+the wrapper uses.
+
+**4. Allow the wrapper to run (Ubuntu 23.10 and newer).** The wrapper runs in its own small
+sandbox, which Ubuntu only allows for programs with an AppArmor profile. From inside `rs-rip`:
+
+```sh
+sed "s|@APP_DIR@|$PWD/app|" apparmor/rs-rip-wrapper | sudo tee /etc/apparmor.d/rs-rip-wrapper >/dev/null
+sudo apparmor_parser -r /etc/apparmor.d/rs-rip-wrapper
+```
+
+Without it, the wrapper stops with `uid_map: Operation not permitted`. Other systems can skip
+this step.
+
+**5. Install and start rs-rip:**
 
 ```sh
 ./install.sh
 rs-rip
 ```
 
-This builds the app, puts a copy next to `app/` and links it as `~/.local/bin/rs-rip`. Run it
-again after changing the code. Don't move the project folder without reinstalling.
+This builds the app, puts a copy next to `app/` and links it as `~/.local/bin/rs-rip`. If that
+folder isn't in your `PATH`, the script says so. Run it again after updating the code. Don't move
+the project folder without running it again, and the AppArmor step too.
 
-On systems where AppArmor blocks user namespaces, such as Ubuntu, the wrapper needs a profile
-once. From the project folder, this installs it for the wrapper in `app/`:
+The first time, the app asks you to sign in (see [Sign in](#sign-in)), then starts the wrapper
+by itself whenever it runs.
+
+**Updating:** run `git pull` in each of the three folders, rebuild amdl and the wrapper as in
+steps 2 and 3 (`go build ...` and `make` in `../wrapper/build`), then from inside `rs-rip`:
 
 ```sh
-sed "s|@APP_DIR@|$PWD/app|" apparmor/rs-rip-wrapper | sudo tee /etc/apparmor.d/rs-rip-wrapper >/dev/null
-sudo apparmor_parser -r /etc/apparmor.d/rs-rip-wrapper
+cp ../apple-music-downloader/amdl ../wrapper/wrapper-lite-rootless app/
+cp -r ../wrapper/rootfs/system/. app/rootfs/system/
+./install.sh
 ```
+
+This keeps your config, history and login (`app/rootfs/data`).
 
 ## Use
 
@@ -142,4 +214,4 @@ in a row, because Apple may lock the account.
 | `amdl.log`, `wrapper.log` | Logs of the current session |
 | `rootfs/data/` | Your login |
 
-**Never share `app/`.** `rootfs/data/` and `config.yaml` contain your login and tokens.
+**Never , EVER share `app/`.** `rootfs/data/` and `config.yaml`  as those contain your login and tokens. **The TUI never sends your credentials other than the wrapper (which sends it to Apple's servers). I am not reponsible for stolen credentials and its your reponsibility where your sensitive credentials are put.**

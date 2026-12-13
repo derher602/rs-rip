@@ -823,6 +823,9 @@ mod tests {
         assert_eq!((tracker.progress.songs.len(), tracker.progress.finished()), (2, 2));
         assert_eq!(tracker.summary, Some((2, 2, 0, 0)));
         assert_eq!(split_after_bar("Downloading... 1.2 MB (300 kB/s)"), ("Downloading... 1.2 MB (300 kB/s)", ""));
+        // As the current amdl prints it.
+        let real = "Decrypting... 100%  (50/50 MB, 10 MB/s) [4s] Decrypted";
+        assert_eq!(split_after_bar(real), ("Decrypting... 100%  (50/50 MB, 10 MB/s) [4s]", "Decrypted"));
     }
 
     #[test]
