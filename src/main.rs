@@ -1,4 +1,6 @@
+mod apple_library;
 mod args;
+mod check;
 mod config;
 mod download;
 mod explain;
@@ -6,7 +8,10 @@ mod formats;
 mod history;
 mod import;
 mod library;
+mod local;
+mod m3u;
 mod permissions;
+mod playlist;
 mod link;
 mod login;
 mod search;
@@ -105,6 +110,9 @@ fn run() -> Result<ExitCode, String> {
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))
         .map_err(|e| format!("Cannot handle Ctrl+C: {e}"))?;
 
+    if args.local.has_request() {
+        return local::run(&args.local, &paths, &interrupted);
+    }
     if args.has_request() {
         return run_requests(&args, &paths, &interrupted);
     }

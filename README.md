@@ -107,10 +107,11 @@ ones hide some parts, and the top bar says so.
 |---|---|
 | Enter | Search, open or download |
 | Tab, ← → | Switch between Lossless, Atmos and both (← → in windows; in the search box they move the cursor) |
-| ↓ | Open the downloads window: every song of running downloads, then the whole history. ↑ from the top closes it |
+| ↓ | Open the downloads window: a tree of every download still to come, its formats and the songs of running ones, then the whole history. ↑ from the top closes it |
 | Shift+↑↓ | Jump between your library, songs, albums and artists in the results |
 | Space | Results: mark songs and albums, then Enter downloads all marked ones |
 | Space, `a` | Choosing songs: tick one, tick all or none |
+| Ctrl+W | Choosing songs from a playlist: get the whole albums of the ticked songs |
 | Esc | Back (in results, unmarks everything first) |
 | Ctrl+A | On an artist's page: choose to get all albums, singles and EPs |
 | Ctrl+F | Download every link in a text file |
@@ -119,9 +120,10 @@ ones hide some parts, and the top bar says so.
 | Enter | In the downloads window: download again, or retry a failed one |
 | Ctrl+R | Retry everything that failed, and restart the wrapper if it stopped |
 | Ctrl+D | Details of one download |
-| Ctrl+P | Settings: music folders, asking before pasted links, and covers |
-| Ctrl+S | Sign in |
+| Ctrl+P | Settings: music folders, asking before pasted links, covers, parallel downloads, and converting |
+| Ctrl+S | Sign in, or save a media-user-token |
 | Ctrl+L | Logs |
+| Ctrl+E | Damaged files, and checking for them |
 | Ctrl+U | Clear the search box |
 | Ctrl+C | Quit |
 
@@ -145,7 +147,22 @@ rs-rip --help
   and EPs, whether to skip clean versions that have an explicit twin, and whether to skip
   albums you already have complete. It shows how many downloads that makes before starting.
 
-The download panels count what was added since the queue was last empty, as in "2 of 5 done".
+- **Playlists:** pasting a single playlist link lists its songs, with the ones you already have
+  unticked. Enter gets the ticked songs into the playlist's own folder (with all of them ticked,
+  the whole playlist). Ctrl+W gets the whole album of every ticked song instead, each album
+  once. Those albums are looked up one song at a time on Apple's public search, which limits
+  how fast it may be asked, so a long playlist takes a while; Esc stops it. Songs whose album
+  wasn't found are listed in the logs. Several links pasted at once are downloaded whole, as
+  before.
+
+The download panels count what was added since the queue was last empty, and what's running
+and waiting, as in "2 of 5 done · 2 running · 1 waiting".
+
+**Parallel downloads:** with this on (Settings, Ctrl+P), up to 3 downloads run at once. If Apple
+says to slow down, the app goes to one at a time, and back after 5 quiet minutes. A single action
+that adds 10 or more downloads (an artist's discography, many marked results, a list file) is a
+big batch: the app suggests turning parallel downloads off for it, as that many requests at once
+make it more likely that Apple limits you. `O` in that window does so.
 Songs count as finished as soon as they are saved.
 
 ## Retries
@@ -156,16 +173,24 @@ saved, so only the missing ones are fetched. Songs that aren't available in that
 problems and cancelled downloads are not retried. If it still fails, its row says
 "Enter retries".
 
-## Atmos
+## Atmos and resolution
 
-Apple's search doesn't say which songs have Dolby Atmos, so the app asks amdl. This uses your
-sign-in and the wrapper and downloads nothing. It takes a few seconds per album and is done when
-the highlight rests on a song or album for a moment, or when an album's song list opens.
+Apple's search doesn't say which songs have Dolby Atmos or how high their resolution is, so the
+app asks amdl. This uses your sign-in and the wrapper and downloads nothing. It takes a few
+seconds per album and is done when the highlight rests on a song or album for a moment, or when
+an album's song list opens. The first 25 results are also checked by themselves, one album at a
+time, while nothing is downloading.
 
-- Results show `Atmos` next to songs and albums that have it.
-- The song list shows which songs have it, and "Atmos 12 of 14" at the top.
+- Results are in columns: artist, album, year and genre for songs; artist, year, tracks and
+  genre for albums. Narrow windows leave out the genre first, then the album.
+- Results show the best lossless resolution and `Atmos`, as in `24/192 Atmos` (24-bit, 192 kHz).
+  For an album, that's the best of its songs.
+- The song list shows each song's, with the album's best and "Atmos 12 of 14" at the top.
 - Downloading only Lossless of something with Atmos says so, and Ctrl+T adds the Atmos download.
 - Downloading Atmos of something without it warns that it will be skipped.
+- Atmos files only play on Apple devices and some TVs and receivers; most other players, cars
+  and Android phones can't play them properly. The first time in a session that you download
+  only Atmos, the app says so, and `L` adds the same in Lossless. `N` stops it from asking again.
 
 amdl prints its settings, including your login tokens, while checking. The app reads only the
 lines about songs and formats, and doesn't log or show any of it.
@@ -179,7 +204,8 @@ every download.
 
 - The main page shows how many songs, albums and artists you have.
 - Searches list matches from your library first, under IN YOUR LIBRARY.
-- Results show `✓ L`, `✓ A` or `✓ L+A` for songs you have in lossless, Atmos or both.
+- Results show `✓ L`, `✓ A` or `✓ L+A` for songs you have in lossless, Atmos or both, and
+  `✓ AAC` for ones in amdl's AAC folder.
   Albums show `✓ 12/12` when complete and `◐ 3/12` when you have part of them.
 - The song picker leaves songs you already have unticked.
 
@@ -191,17 +217,95 @@ run as their own user and would skip them, so after every download, and during l
 the app makes music files, covers and folders readable by others (as your umask allows, usually
 644 and 755). It only adds read access and never removes anything.
 
+## Playlists for Navidrome
+
+These commands make playlists from songs you already have. They run without the wrapper, a
+sign-in or a connection.
+
+```sh
+rs-rip --folder-playlist "/music/Road trip"                    # the songs in a folder
+rs-rip --apple-library Library.xml                             # list your Apple playlists
+rs-rip --apple-library Library.xml --playlist "Road trip"      # show one's songs, ✓ if you have them
+rs-rip --apple-library Library.xml --write-playlists           # write them all
+```
+
+`Library.xml` is exported from Apple's Music app on a Mac (File > Library > Export Library) or from
+iTunes on Windows. Songs are matched by artist and title, from the same album if possible, and ones
+you don't have are left out. Like the rest of the library index, matching only sees `.m4a` files;
+`--folder-playlist` takes other formats too.
+
+The `.m3u8` files go to `Playlists` in your lossless folder, or to `--playlist-dir`. Paths in them are
+relative, so they also work when Navidrome runs in a container, as long as it can see both the
+playlists and the songs. Navidrome imports them at its next scan, and so does anything else that
+reads `.m3u8` files. Run a command again to update its playlists. Playlist files that rs-rip didn't
+make are never overwritten, and playlists you deleted in Apple Music are not removed here.
+
+## Checking for damaged files
+
+"Check all songs for decoding errors" in the settings (Ctrl+P) decodes every song in your lossless,
+Atmos and AAC folders and lists the damaged ones. Ctrl+E shows the list: `S` starts or stops the
+check, and `R` checks everything again. It needs [ffmpeg](https://ffmpeg.org), and only reads your
+music: nothing is changed, deleted or downloaded.
+
+- Results are remembered, so after the first time only new and changed files are checked. A check
+  that was stopped, or cut off by quitting, carries on where it was.
+- "Cut short" means the audio ends early. "4 errors, first at 0:54" means it plays to the end, but
+  with bad spots, which may be inaudible or may make a player skip the song.
+- The main page counts damaged songs, and library matches show a yellow `!` beside them in windows
+  wide enough for the `✓` marks. They still count as songs you have.
+- While downloads run, it checks one file at a time instead of four.
+- If a song is cut off in your player but passes here, the player is the likely cause. A file that
+  is short but says so itself, such as a preview, passes too.
+
+Without the full screen app:
+
+```sh
+rs-rip --check-files                  # your music folders
+rs-rip --check-files "/music/Album"   # a folder or file
+rs-rip --check-files --recheck        # also what was checked before
+```
+
+`--skip-damaged` with the playlist commands above leaves out files that a check found damaged, and
+uses another file of the same song if you have one.
+
 ## Covers
 
 Covers are drawn as sharp images in kitty, Ghostty, WezTerm and foot, and as coloured blocks
 everywhere else. That includes Konsole and terminals reached over SSH, which claim to show images
 but don't. A note under the cover says why it's blocky. If covers still look wrong, set Covers to Blocks or Off in the settings (Ctrl+P).
 
+## Converting
+
+Settings (Ctrl+P) choose what lossless downloads become, with a note on why you'd want each:
+
+| Choice | Good for |
+|---|---|
+| Keep ALAC | Apple's lossless files as they come |
+| FLAC | Same quality, plays almost everywhere outside Apple's apps |
+| MP3 | Plays on anything, at about a fifth of the size, losing some quality |
+| AAC | Apple's own 256 kbps AAC, downloaded as is rather than converted. Small, ideal for phones |
+| Opus | The best sound for its size, but older devices may not play it |
+| WAV | Uncompressed, for editing or burning CDs |
+
+FLAC, MP3, Opus and WAV use amdl's own conversion (`convert-*` in `config.yaml`), which needs
+[ffmpeg](https://ffmpeg.org). That setting applies to every download, Atmos included. Atmos files
+are lossy, so with `convert-skip-lossy-to-lossless: true` (the default) amdl leaves them alone
+when converting to FLAC or WAV; converting to MP3 or Opus may turn them into stereo files. "Keep the original .m4a
+files too" keeps Apple's files next to the converted ones; without them, the app can't tell which
+songs you already have, as it only reads `.m4a` files. AAC downloads go to amdl's AAC folder
+(`aac-save-folder`), and the format tabs say AAC instead of Lossless.
+
 ## Sign in
 
 Ctrl+S asks for your Apple ID, password and two-factor code. The password goes straight to the
 wrapper and is never saved. If it fails, your previous login is put back. Don't retry many times
 in a row, because Apple may lock the account.
+
+The same window has a Token field for amdl's `media-user-token`. amdl uses it for music videos,
+lyrics and stations; the wrapper has its own login and doesn't read it. To get it, sign in at
+music.apple.com in a browser and copy the value of its `media-user-token` cookie (in the
+developer tools, under storage or application). Paste it into the field and press Enter: it is
+saved in `config.yaml` and nowhere else, and shown only as dots.
 
 ## Files
 
@@ -211,6 +315,7 @@ in a row, because Apple may lock the account.
 | `settings.json` | Settings of this app |
 | `history.json` | The last 1,000 downloads |
 | `library.json` | The index of your music folders |
+| `checks.json` | Which files were checked for damage, and what was found |
 | `amdl.log`, `wrapper.log` | Logs of the current session |
 | `rootfs/data/` | Your login |
 

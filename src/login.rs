@@ -94,6 +94,21 @@ pub fn check(user: &str, password: &Secret) -> Result<(), String> {
     Err(problem.to_string())
 }
 
+/// Why this can't be a media-user-token, if it can't. The real ones are a few hundred
+/// characters of letters, digits and "+/=.".
+pub fn check_token(token: &Secret) -> Result<(), String> {
+    let token = token.as_str();
+    if token.is_empty() {
+        Err("Paste your media-user-token first".to_string())
+    } else if token.contains(|c: char| c.is_whitespace() || c.is_control() || "\"'\\#".contains(c)) {
+        Err("That doesn't look like a media-user-token: it has spaces, quotes or other odd characters".to_string())
+    } else if token.len() < 100 {
+        Err("That is too short for a media-user-token. Copy the whole value of the cookie".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether there is a wrapper installed that nobody has signed in to.
 pub fn is_missing(paths: &Paths) -> bool {
     let data = paths.login_data();
@@ -445,6 +460,15 @@ mod tests {
             ("me", &"x".repeat(58)),
         ] {
             assert!(check(user, &secret(password)).is_err(), "{user:?} {password:?}");
+        }
+    }
+
+    #[test]
+    fn media_user_tokens() {
+        let real = "0.Ab+/=".to_string() + &"x".repeat(200);
+        assert!(check_token(&secret(&real)).is_ok());
+        for token in ["", "short", &format!("{real} x"), &format!("\"{real}\""), &format!("{real}#")] {
+            assert!(check_token(&secret(token)).is_err(), "{token:?}");
         }
     }
 

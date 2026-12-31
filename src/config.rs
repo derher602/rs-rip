@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::download::Format;
+use crate::settings::Convert;
 
 const WRAPPER_BIN_NAME: &str = "wrapper-lite-rootless";
 const AMDL_BIN_NAME: &str = "amdl";
@@ -70,6 +71,11 @@ impl Paths {
         self.app_dir.join("library.json")
     }
 
+    /// What checking files for damage found.
+    pub fn checks(&self) -> PathBuf {
+        self.app_dir.join("checks.json")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.app_dir.join("settings.json")
     }
@@ -90,6 +96,47 @@ impl Paths {
     /// Where amdl saves songs in this format.
     pub fn save_dir(&self, format: Format) -> Option<PathBuf> {
         self.config_value(save_dir_key(format)?).map(|dir| self.app_dir.join(dir))
+    }
+
+    /// What amdl converts downloads to, if anything, and whether it keeps the originals.
+    pub fn conversion(&self) -> (Convert, bool) {
+        let is_on = self.config_value(Setting::ConvertAfterDownload).as_deref() == Some("true");
+        let format = self.config_value(Setting::ConvertFormat).unwrap_or_default();
+        let convert = match format.to_lowercase().as_str() {
+            _ if !is_on => Convert::Off,
+            "flac" => Convert::Flac,
+            "mp3" => Convert::Mp3,
+            "opus" => Convert::Opus,
+            "wav" => Convert::Wav,
+            _ => Convert::Off,
+        };
+        let keep = self.config_value(Setting::ConvertKeepOriginal).as_deref() == Some("true");
+        (convert, keep)
+    }
+
+    /// Have amdl convert what it downloads, or stop it. AAC is downloaded as such instead.
+    pub fn set_conversion(&self, convert: Convert, keep_original: bool) -> Result<(), String> {
+        let mut changes = vec![(Setting::ConvertAfterDownload, Value::Raw(convert.amdl_format().is_some().to_string()))];
+        if let Some(format) = convert.amdl_format() {
+            changes.push((Setting::ConvertFormat, Value::Text(format.to_string())));
+        }
+        changes.push((Setting::ConvertKeepOriginal, Value::Raw(keep_original.to_string())));
+        // amdl doesn't convert to AAC, so to amdl that is the same as not converting.
+        let wanted = if convert.amdl_format().is_some() { convert } else { Convert::Off };
+        if self.conversion() == (wanted, keep_original) {
+            return Ok(());
+        }
+        self.write_config(changes)
+    }
+
+    /// Whether config.yaml has a media-user-token, other than the example's placeholder.
+    pub fn has_media_user_token(&self) -> bool {
+        self.config_value(Setting::MediaUserToken).is_some_and(|token| is_real_token(&token))
+    }
+
+    /// Put a media-user-token in config.yaml for amdl.
+    pub fn set_media_user_token(&self, token: &str) -> Result<(), String> {
+        self.write_config(vec![(Setting::MediaUserToken, Value::Text(token.to_string()))])
     }
 
     /// Use other music folders, creating them if needed. Only touches what is different.
@@ -117,18 +164,29 @@ impl Paths {
         {
             return Err(same.to_string());
         }
-        if changes.is_empty() {
+        let mut values = Vec::new();
+        for (format, folder) in changes {
+            let folder = folder.to_str().ok_or("That folder name is not valid text")?;
+            let setting = save_dir_key(format).expect("these formats have folders");
+            values.push((setting, Value::Text(folder.to_string())));
+        }
+        if values.is_empty() {
             return Ok(());
         }
+        self.write_config(values)
+    }
 
+    /// Change settings in config.yaml, keeping everything else as it is.
+    fn write_config(&self, changes: Vec<(Setting, Value)>) -> Result<(), String> {
         let error = |e: io::Error| format!("Cannot change config.yaml: {e}");
         // Follow a link, so that it isn't replaced by a file.
         let path = self.app_dir.join("config.yaml").canonicalize().map_err(error)?;
         let mut config = fs::read_to_string(&path).map_err(error)?;
-        for (format, folder) in changes {
-            let key = save_dir_key(format).expect("these formats have folders").key(&config);
-            let folder = folder.to_str().ok_or("That folder name is not valid text")?;
-            config = replace_value(&config, key, folder);
+        for (setting, value) in changes {
+            let key = setting.key(&config).ok_or_else(|| {
+                format!("This amdl's config.yaml has no {} setting to change", setting.flat_name())
+            })?;
+            config = replace_value(&config, &key, &value);
         }
         // Copying first keeps the permissions, as the file holds a token.
         let copy = path.with_extension("yaml.new");
@@ -140,38 +198,116 @@ impl Paths {
 
     fn config_value(&self, setting: Setting) -> Option<String> {
         let config = fs::read_to_string(self.app_dir.join("config.yaml")).ok()?;
-        find_value(&config, setting.key(&config))
+        find_value(&config, &setting.key(&config)?)
     }
+}
+
+/// Whether a media-user-token looks real, rather than the example's "your-media-user-token".
+fn is_real_token(token: &str) -> bool {
+    token.len() >= 100 && !token.contains(char::is_whitespace)
+}
+
+/// A value to write into config.yaml.
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    /// Quoted, for paths and other text.
+    Text(String),
+    /// As is, for true, false and numbers.
+    Raw(String),
 }
 
 /// The amdl settings this app uses. Newer amdl versions group settings in sections, as in
 /// "paths:" then "  alac: ...", where older ones have "alac-save-folder: ..." at the top.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Setting {
     Storefront,
     LosslessFolder,
     AtmosFolder,
+    AacFolder,
+    ConvertAfterDownload,
+    ConvertFormat,
+    ConvertKeepOriginal,
+    MediaUserToken,
 }
 
 impl Setting {
-    /// Its name in this config: "section.name" for the newer layout.
-    fn key(self, config: &str) -> &'static str {
-        let is_grouped = config.lines().any(|line| matches!(line.trim_end(), "general:" | "paths:" | "media:"));
-        match (self, is_grouped) {
-            (Setting::Storefront, true) => "general.storefront",
-            (Setting::Storefront, false) => "storefront",
-            (Setting::LosslessFolder, true) => "paths.alac",
-            (Setting::LosslessFolder, false) => "alac-save-folder",
-            (Setting::AtmosFolder, true) => "paths.atmos",
-            (Setting::AtmosFolder, false) => "atmos-save-folder",
+    /// Its name in the older layout, with everything at the top.
+    fn flat_name(self) -> &'static str {
+        match self {
+            Setting::Storefront => "storefront",
+            Setting::LosslessFolder => "alac-save-folder",
+            Setting::AtmosFolder => "atmos-save-folder",
+            Setting::AacFolder => "aac-save-folder",
+            Setting::ConvertAfterDownload => "convert-after-download",
+            Setting::ConvertFormat => "convert-format",
+            Setting::ConvertKeepOriginal => "convert-keep-original",
+            Setting::MediaUserToken => "media-user-token",
         }
     }
+
+    /// Where it goes in the newer layout, for the ones whose place is known.
+    fn grouped_key(self) -> Option<&'static str> {
+        match self {
+            Setting::Storefront => Some("general.storefront"),
+            Setting::LosslessFolder => Some("paths.alac"),
+            Setting::AtmosFolder => Some("paths.atmos"),
+            Setting::AacFolder => Some("paths.aac"),
+            _ => None,
+        }
+    }
+
+    /// Its name in this config: "section.name" for the newer layout. There, settings whose
+    /// place isn't known are looked for by their old name, and if they aren't there, there is
+    /// no telling where they would go.
+    fn key(self, config: &str) -> Option<String> {
+        let is_grouped = config.lines().any(|line| matches!(line.trim_end(), "general:" | "paths:" | "media:"));
+        match self.grouped_key() {
+            _ if !is_grouped => Some(self.flat_name().to_string()),
+            Some(key) => Some(key.to_string()),
+            None => find_key(config, &[self.flat_name()]),
+        }
+    }
+}
+
+/// Where a setting with one of these names is: "name" at the top, or "section.name" directly
+/// inside a section.
+fn find_key(config: &str, names: &[&str]) -> Option<String> {
+    let lines: Vec<&str> = config.lines().collect();
+    let name_of = |text: &str| text.split_once(':').map(|(name, _)| name.trim_end().to_string());
+    let mut section: Option<String> = None;
+    for line in &lines {
+        let text = line.trim_start();
+        if text.trim().is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let Some(name) = name_of(text) else { continue };
+        if line.len() == text.len() {
+            let rest = text.split_once(':').map(|(_, rest)| rest.trim()).unwrap_or_default();
+            if rest.is_empty() || rest.starts_with('#') {
+                section = Some(name);
+            } else {
+                section = None;
+                if names.contains(&name.as_str()) {
+                    return Some(name);
+                }
+            }
+        } else if let Some(section) = &section
+            && names.contains(&name.as_str())
+        {
+            let key = format!("{section}.{name}");
+            if find_line(&lines, &key).is_some() {
+                return Some(key);
+            }
+        }
+    }
+    None
 }
 
 fn save_dir_key(format: Format) -> Option<Setting> {
     match format {
         Format::Lossless => Some(Setting::LosslessFolder),
         Format::Atmos => Some(Setting::AtmosFolder),
+        Format::Aac => Some(Setting::AacFolder),
         Format::Video => None,
     }
 }
@@ -237,8 +373,11 @@ fn check_writable(folder: &Path) -> io::Result<()> {
 }
 
 /// Change a value, keeping its comment and everything around it.
-fn replace_value(config: &str, key: &str, value: &str) -> String {
-    let quoted = format!("'{}'", value.replace('\'', "''"));
+fn replace_value(config: &str, key: &str, value: &Value) -> String {
+    let quoted = match value {
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Raw(text) => text.clone(),
+    };
     let mut lines: Vec<String> = config.split_inclusive('\n').map(str::to_string).collect();
     let found = find_line(&lines.iter().map(String::as_str).collect::<Vec<_>>(), key);
     if let Some((at, value_start)) = found {
@@ -313,6 +452,10 @@ fn find_value(config: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn text(value: &str) -> Value {
+        Value::Text(value.to_string())
+    }
+
     #[test]
     fn config_values() {
         let config = "a: plain words\nb: \"quo # ted\" # note\nc: us   # note\nd: \"\"\n";
@@ -328,7 +471,7 @@ mod tests {
         let config = "# top\na: old   # note\nb: \"x # y\" # two\nc: 'it''s' # three\nabc: 1\nd:   # empty\n";
         let mut new = config.to_string();
         for key in ["a", "b", "c", "d", "e"] {
-            new = replace_value(&new, key, "/it's # new");
+            new = replace_value(&new, key, &text("/it's # new"));
             assert_eq!(find_value(&new, key).as_deref(), Some("/it's # new"), "{key}\n{new}");
         }
         let quoted = "'/it''s # new'";
@@ -344,22 +487,64 @@ mod tests {
             media:\n  mv:\n    alac: nested\n  alac-max: 1\npaths:   # folders\n\
             \n  # Save folder for ALAC\n  alac: \"AM-Lossless\"  # ALAC\n  atmos: 'AM-Atmos'\n\
             metadata:\n  alac: wrong\n";
-        assert_eq!(Setting::Storefront.key(config), "general.storefront");
+        assert_eq!(Setting::Storefront.key(config).as_deref(), Some("general.storefront"));
         assert_eq!(find_value(config, "general.storefront").as_deref(), Some("jp"));
         assert_eq!(find_value(config, "paths.alac").as_deref(), Some("AM-Lossless"));
         assert_eq!(find_value(config, "paths.atmos").as_deref(), Some("AM-Atmos"));
         assert_eq!(find_value(config, "media.alac"), None, "only the section's own settings");
         assert_eq!(find_value(config, "alac"), None, "not a top-level one");
 
-        let new = replace_value(config, "paths.alac", "/music/it's");
+        let new = replace_value(config, "paths.alac", &text("/music/it's"));
         assert!(new.contains("\n  alac: '/music/it''s'  # ALAC\n  atmos: 'AM-Atmos'\n"), "{new}");
         assert_eq!(new.lines().count(), config.lines().count());
-        let added = replace_value("general:\n  proxy: \"\"\npaths:\n  aac: x\n  mv:\n    max: 1\n", "paths.atmos", "/a");
+        let added = replace_value("general:\n  proxy: \"\"\npaths:\n  aac: x\n  mv:\n    max: 1\n", "paths.atmos", &text("/a"));
         assert_eq!(added, "general:\n  proxy: \"\"\npaths:\n  atmos: '/a'\n  aac: x\n  mv:\n    max: 1\n");
         assert_eq!(find_value(&added, "paths.atmos").as_deref(), Some("/a"));
-        let section = replace_value("general:\n  proxy: \"\"\n", "paths.alac", "/l");
+        let section = replace_value("general:\n  proxy: \"\"\n", "paths.alac", &text("/l"));
         assert_eq!(find_value(&section, "paths.alac").as_deref(), Some("/l"));
-        assert_eq!(Setting::LosslessFolder.key("alac-save-folder: x\n"), "alac-save-folder");
+        assert_eq!(Setting::LosslessFolder.key("alac-save-folder: x\n").as_deref(), Some("alac-save-folder"));
+    }
+
+    #[test]
+    fn conversion_and_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("rs-rip-convert-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { amdl_bin: dir.join("a"), wrapper_bin: dir.join("w"), app_dir: dir.clone() };
+        let file = dir.join("config.yaml");
+        let token = "0.".to_string() + &"x".repeat(150);
+        let flat = "media-user-token: \"your-media-user-token\" # note\n\
+            convert-after-download: false     # Enable\nconvert-format: \"flac\"  # flac | mp3\n\
+            convert-keep-original: false # Keep\n";
+        fs::write(&file, flat).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = (paths.conversion(), paths.has_media_user_token());
+        paths.set_conversion(Convert::Mp3, true).unwrap();
+        let mp3 = paths.conversion();
+        paths.set_conversion(Convert::Aac, true).unwrap();
+        let aac = (paths.conversion(), fs::read_to_string(&file).unwrap());
+        paths.set_media_user_token(&token).unwrap();
+        let flat_after = fs::read_to_string(&file).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+
+        // A newer layout, where these settings sit in a section of their own.
+        let grouped = "general:\n  storefront: us\nauth:\n  media-user-token: \"\"\npaths:\n  alac: x\n";
+        fs::write(&file, grouped).unwrap();
+        paths.set_media_user_token(&token).unwrap();
+        let grouped_token = (paths.has_media_user_token(), fs::read_to_string(&file).unwrap());
+        let unknown = paths.set_conversion(Convert::Flac, false);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(before, ((Convert::Off, false), false));
+        assert_eq!(mp3, (Convert::Mp3, true));
+        assert_eq!(aac.0, (Convert::Off, true), "amdl doesn't convert to AAC");
+        assert!(aac.1.contains("convert-after-download: false # Enable\n"), "{}", aac.1);
+        assert!(aac.1.contains("convert-format: 'mp3'  # flac | mp3\n"), "{}", aac.1);
+        assert!(flat_after.starts_with(&format!("media-user-token: '{token}' # note\n")), "{flat_after}");
+        assert_eq!(mode, 0o600);
+        assert!(grouped_token.0);
+        assert!(grouped_token.1.contains(&format!("auth:\n  media-user-token: '{token}'\npaths:")), "{}", grouped_token.1);
+        assert!(unknown.unwrap_err().contains("no convert-after-download setting"));
     }
 
     #[test]

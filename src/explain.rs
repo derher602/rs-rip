@@ -28,7 +28,7 @@ pub fn explain(format: Format, state: &JobState, failures: &[Failure]) -> String
 fn unavailable(format: Format) -> &'static str {
     match format {
         Format::Atmos => "Apple has no Atmos version. Nothing went wrong. Try Lossless.",
-        Format::Lossless | Format::Video => "Apple doesn't offer this in your region.",
+        Format::Lossless | Format::Aac | Format::Video => "Apple doesn't offer this in your region.",
     }
 }
 

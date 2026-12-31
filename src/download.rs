@@ -24,6 +24,8 @@ pub enum Format {
     Lossless,
     Atmos,
     Video,
+    /// Apple's own AAC, in place of lossless.
+    Aac,
 }
 
 impl Format {
@@ -32,6 +34,7 @@ impl Format {
             Format::Lossless => "Lossless",
             Format::Atmos => "Atmos",
             Format::Video => "Video",
+            Format::Aac => "AAC",
         }
     }
 }
@@ -41,7 +44,8 @@ pub struct Job {
     pub id: usize,
     pub title: String,
     pub url: String,
-    /// Ids of the songs picked from an album, or empty for everything the link points at.
+    /// Ids of the songs picked from an album, or their places in a playlist counting from 1, or
+    /// empty for everything the link points at.
     pub picked: Vec<String>,
     pub format: Format,
     pub state: JobState,
@@ -113,10 +117,16 @@ impl Job {
 
     /// The links for amdl: one per picked song, or just the one.
     fn links(&self) -> Vec<String> {
-        if self.picked.is_empty() {
+        if self.picked.is_empty() || self.selection().is_some() {
             return vec![self.url.clone()];
         }
         self.picked.iter().map(|song| format!("{}?i={song}", self.url)).collect()
+    }
+
+    /// What to answer amdl's selective mode with, as in "3,7,12", for songs picked from a
+    /// playlist. Their links would save them with their albums rather than the playlist.
+    fn selection(&self) -> Option<String> {
+        (self.url.contains("/playlist/") && !self.picked.is_empty()).then(|| self.picked.join(","))
     }
 }
 
@@ -195,12 +205,21 @@ pub fn start(
         .stdout(output_writer.try_clone().map_err(start_error)?)
         .stderr(output_writer)
         .process_group(0);
-    if job.format == Format::Atmos {
-        command.arg("--atmos");
+    match job.format {
+        Format::Atmos => drop(command.arg("--atmos")),
+        Format::Aac => drop(command.arg("--aac")),
+        Format::Lossless | Format::Video => {}
+    }
+    let selection = job.selection();
+    if selection.is_some() {
+        command.arg("--select");
     }
     let job_started = SystemTime::now();
     let mut child = command.arg("--").args(job.links()).spawn().map_err(start_error)?;
     drop(command); // closes our copies of the pipe, so reading ends when amdl does
+    if let (Some(selection), Some(input)) = (selection, child.stdin.as_mut()) {
+        let _ = input.write_all(format!("{selection}\n").as_bytes());
+    }
 
     let group = Pid::from_raw(child.id() as i32);
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -704,7 +723,13 @@ mod tests {
         assert_eq!(job.links(), ["https://music.apple.com/us/album/11"]);
         job.picked = vec!["33".into(), "44".into()];
         assert_eq!(job.links()[1], "https://music.apple.com/us/album/11?i=44");
-        assert_eq!(job.expected(), 2);
+        assert_eq!((job.expected(), job.selection()), (2, None));
+
+        let mut playlist = self::job("Mix", "playlist/pl.abc", Format::Lossless);
+        assert_eq!(playlist.selection(), None, "the whole playlist");
+        playlist.picked = vec!["3".into(), "12".into()];
+        assert_eq!(playlist.links(), ["https://music.apple.com/us/playlist/pl.abc"]);
+        assert_eq!((playlist.selection().as_deref(), playlist.expected()), (Some("3,12"), 2));
     }
 
     #[test]

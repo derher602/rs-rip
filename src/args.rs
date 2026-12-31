@@ -40,9 +40,58 @@ pub struct Args {
     #[arg(long)]
     all_albums: bool,
 
+    #[command(flatten)]
+    pub local: LocalArgs,
+
     /// Any other amdl options, after "--"
     #[arg(last = true, value_name = "AMDL_OPTIONS")]
     extra: Vec<OsString>,
+}
+
+/// For music that is already on this computer.
+#[derive(clap::Args, Debug)]
+#[command(next_help_heading = "Your own music files")]
+pub struct LocalArgs {
+    /// List the playlists in a library file exported from Apple's Music app or iTunes
+    #[arg(long, value_name = "XML_FILE", conflicts_with_all = REQUESTS)]
+    pub apple_library: Option<PathBuf>,
+
+    /// With --apple-library, only this playlist, with its songs
+    #[arg(long, value_name = "NAME", requires = "apple_library")]
+    pub playlist: Option<String>,
+
+    /// With --apple-library, write .m3u8 playlists of the songs you have, for Navidrome
+    #[arg(long, requires = "apple_library")]
+    pub write_playlists: bool,
+
+    /// Write a .m3u8 playlist of the music files in a folder
+    #[arg(long, value_name = "FOLDER", conflicts_with_all = REQUESTS, conflicts_with = "apple_library")]
+    pub folder_playlist: Option<PathBuf>,
+
+    /// Where to write playlists, instead of "Playlists" in the lossless folder
+    #[arg(long, value_name = "FOLDER")]
+    pub playlist_dir: Option<PathBuf>,
+
+    /// Find damaged or cut short files, in your music folders or this folder or file
+    #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with_all = REQUESTS,
+        conflicts_with_all = ["apple_library", "folder_playlist"])]
+    pub check_files: Option<Option<PathBuf>>,
+
+    /// With --check-files, also check files that were checked before and didn't change
+    #[arg(long, requires = "check_files")]
+    pub recheck: bool,
+
+    /// Leave files that --check-files found damaged out of the playlists
+    #[arg(long, conflicts_with_all = REQUESTS, conflicts_with = "check_files")]
+    pub skip_damaged: bool,
+}
+
+const REQUESTS: [&str; 8] = ["artist", "album", "song", "links", "file", "atmos", "aac", "all_albums"];
+
+impl LocalArgs {
+    pub fn has_request(&self) -> bool {
+        self.apple_library.is_some() || self.folder_playlist.is_some() || self.check_files.is_some()
+    }
 }
 
 impl Args {
@@ -57,7 +106,7 @@ impl Args {
 
     /// Whether options were given that only make sense with a search or link.
     pub fn has_options(&self) -> bool {
-        self.atmos || self.aac || self.all_albums || !self.extra.is_empty()
+        self.atmos || self.aac || self.all_albums || self.local.playlist_dir.is_some() || self.local.skip_damaged || !self.extra.is_empty()
     }
 
     /// The argument list for each amdl run that is needed.
@@ -178,6 +227,21 @@ mod tests {
         assert!(parse(&["-s", "x", ALBUM]).is_err());
         assert!(parse(&["--atmos", "--aac", ALBUM]).is_err());
         assert!(parse(&[ALBUM, "nonsense"]).unwrap().amdl_runs("us").is_err());
+    }
+
+    #[test]
+    fn local_commands() {
+        assert_eq!(parse(&["--check-files"]).unwrap().local.check_files, Some(None));
+        assert_eq!(parse(&["--check-files", "x"]).unwrap().local.check_files, Some(Some("x".into())));
+        assert!(parse(&["--apple-library", "x", "--playlist", "y", "--write-playlists"]).unwrap().local.has_request());
+        assert!(parse(&["--write-playlists"]).is_err());
+        assert!(parse(&["--apple-library", "x", ALBUM]).is_err());
+        assert!(parse(&["--apple-library", "x", "--check-files"]).is_err());
+        assert!(!parse(&[ALBUM]).unwrap().local.has_request());
+        assert!(parse(&["--check-files", "--recheck"]).unwrap().local.recheck);
+        assert!(parse(&["--recheck"]).is_err());
+        assert!(parse(&["--folder-playlist", "x", "--skip-damaged"]).unwrap().local.skip_damaged);
+        assert!(parse(&["--skip-damaged"]).unwrap().has_options());
     }
 
     #[test]

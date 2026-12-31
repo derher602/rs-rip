@@ -7,9 +7,9 @@ mod ui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
+use crate::check::{self, Checks};
 use crate::config::{self, Paths};
 use crate::download::{self, Format, JobState};
 use crate::formats;
@@ -26,10 +27,11 @@ use crate::history::History;
 use crate::import;
 use crate::library::{self, Library};
 use crate::login;
+use crate::playlist;
 use crate::search;
-use crate::settings::Settings;
+use crate::settings::{Convert, Settings};
 use crate::wrapper::{self, Status, Wrapper};
-use app::{Action, App, AtmosCheck, Update, Window};
+use app::{Action, App, FormatCheck, Update, Window};
 use art::Art;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -64,6 +66,12 @@ struct Worker {
     atmos: Option<JoinHandle<()>>,
     /// The album the highlight is on, and since when.
     atmos_wish: Option<(u64, Instant)>,
+    /// Stops the running search for a playlist's albums.
+    album_search: Option<Arc<AtomicBool>>,
+    /// The check for damaged files that is running, and what stops it.
+    file_check: Option<(JoinHandle<()>, Arc<AtomicBool>)>,
+    /// How many files it may decode at once.
+    check_limit: Arc<AtomicUsize>,
     sender: Sender<Update>,
 }
 
@@ -86,11 +94,18 @@ pub fn run(paths: Paths, interrupted: &AtomicBool) -> Result<(), String> {
         Err(e) => app.add_error(e),
     }
     app.folders = folders(&paths);
+    // config.yaml has the last say on what amdl converts to. AAC is only known to us.
+    let (convert, keep_original) = paths.conversion();
+    app.keep_original = keep_original;
+    if convert != Convert::Off || app.settings.convert != Convert::Aac {
+        app.settings.convert = convert;
+    }
     match Library::load(&paths.library()) {
         Ok(library) => app.library = Arc::new(library),
         Err(e) => app.add_error(e),
     }
     app.signed_in = !login::is_missing(&paths);
+    app.has_token = paths.has_media_user_token();
     let mut worker = Worker {
         paths,
         wrapper: None,
@@ -102,8 +117,13 @@ pub fn run(paths: Paths, interrupted: &AtomicBool) -> Result<(), String> {
         rescan: true,
         atmos: None,
         atmos_wish: None,
+        album_search: None,
+        file_check: None,
+        check_limit: Arc::new(AtomicUsize::new(check::WORKERS)),
         sender,
     };
+    app.file_check.missing_tool = check::missing_tool();
+    worker.load_checks(&mut app);
     worker.start_wrapper(&mut app);
     if !app.signed_in && !app.settings.skip_sign_in {
         app.open(Window::SignIn);
@@ -128,6 +148,11 @@ pub fn run(paths: Paths, interrupted: &AtomicBool) -> Result<(), String> {
     if let Some(sign_in) = worker.sign_in.take() {
         sign_in.cancel();
         sign_in.join();
+    }
+    // It saves what it found so far.
+    if let Some((check, stop)) = worker.file_check.take() {
+        stop.store(true, Ordering::Relaxed);
+        let _ = check.join();
     }
     // Take in how the last job ended before calling the rest unfinished.
     for update in updates.try_iter() {
@@ -170,7 +195,12 @@ impl Worker {
             }
             for update in updates.try_iter() {
                 let signed_in = matches!(update, Update::SignIn(login::Event::Finished(_)));
+                // Files may have been replaced, and other folders chosen.
+                let checks_changed = matches!(update, Update::Library { .. } | Update::FileCheckEnded(_));
                 app.update(update);
+                if checks_changed && app.file_check.running.is_none() {
+                    self.load_checks(app);
+                }
                 if signed_in {
                     if let Some(sign_in) = self.sign_in.take() {
                         sign_in.join();
@@ -187,6 +217,9 @@ impl Worker {
                 self.scan_library(app);
             }
             self.check_atmos(app);
+            // Downloads need the disk more.
+            let limit = if self.active.is_empty() { check::WORKERS } else { 1 };
+            self.check_limit.store(limit, Ordering::Relaxed);
             art.set_mode(app.settings.covers);
             if app.window() == Some(Window::Logs) && log_read.is_none_or(|at| at.elapsed() > LOG_REFRESH) {
                 app.wrapper_log = tail(&self.paths.wrapper_log(), ui::LOG_LINES);
@@ -252,12 +285,24 @@ impl Worker {
                     songs: search::album_songs(&album_id, &storefront),
                 });
             }
+            Action::Playlist { request, url } => {
+                let paths = self.paths.clone();
+                self.in_background(move || Update::Playlist { request, result: playlist::list(&paths, &url) });
+            }
+            Action::FindAlbums { request, songs, storefront } => {
+                self.cancel_album_search();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                self.album_search = Some(cancelled.clone());
+                let sender = self.sender.clone();
+                thread::spawn(move || find_albums(request, &songs, &storefront, &sender, &cancelled));
+            }
+            Action::CancelAlbums => self.cancel_album_search(),
             Action::CancelDownloads(ids) => {
                 for active in ids.iter().filter_map(|id| self.active.get(id)) {
                     active.cancel();
                 }
             }
-            Action::SaveSettings { folders: new, settings } => {
+            Action::SaveSettings { folders: new, settings, conversion } => {
                 let result = match new {
                     Some([lossless, atmos]) => {
                         self.rescan = true;
@@ -265,8 +310,28 @@ impl Worker {
                     }
                     None => Ok(()),
                 };
+                let result = result.and_then(|()| match conversion {
+                    Some((convert, keep)) => self.paths.set_conversion(convert, keep),
+                    None => Ok(()),
+                });
                 let result = result.and_then(|()| settings.save(&self.paths.settings()));
-                app.settings_saved(result, settings, folders(&self.paths));
+                let keep_original = self.paths.conversion().1;
+                app.settings_saved(result, settings, folders(&self.paths), keep_original);
+            }
+            Action::CheckFiles { again, folders: new } => {
+                if let Some([lossless, atmos]) = new {
+                    let result = self.paths.set_save_dirs(&lossless, &atmos);
+                    self.rescan = true;
+                    if !app.check_folders_saved(result, folders(&self.paths)) {
+                        return;
+                    }
+                }
+                self.check_files(again, app);
+            }
+            Action::StopCheck => {
+                if let Some((_, stop)) = &self.file_check {
+                    stop.store(true, Ordering::Relaxed);
+                }
             }
             Action::RestartWrapper => self.start_wrapper(app),
             Action::SignIn { user, password } => {
@@ -287,6 +352,7 @@ impl Worker {
                 let service = self.wrapper.take();
                 self.sign_in = Some(login::start(&self.paths, service, user, password, send));
             }
+            Action::SaveToken(token) => app.token_saved(self.paths.set_media_user_token(token.as_str())),
             Action::SubmitCode(code) => {
                 if let Some(Err(e)) = self.sign_in.as_ref().map(|s| s.submit_code(&code)) {
                     app.add_error(e);
@@ -306,6 +372,41 @@ impl Worker {
         }
     }
 
+    fn music_folders(&self) -> Vec<PathBuf> {
+        let formats = [Format::Lossless, Format::Atmos, Format::Aac];
+        formats.into_iter().filter_map(|format| self.paths.save_dir(format)).collect()
+    }
+
+    /// Show what earlier checks for damaged files found.
+    fn load_checks(&self, app: &mut App) {
+        match Checks::load(&self.paths.checks()) {
+            Ok(checks) => {
+                let (count, damaged) = checks.within(&self.music_folders());
+                app.file_check.set_known(count, damaged);
+            }
+            Err(e) => app.add_error(e),
+        }
+    }
+
+    /// Look for damaged files in the background. This only reads the files that are there.
+    fn check_files(&mut self, again: bool, app: &mut App) {
+        if app.file_check.running.is_some() {
+            return;
+        }
+        app.file_check.running = Some((0, 0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (places, saved) = (self.music_folders(), self.paths.checks());
+        let (stop_it, limit, sender) = (stop.clone(), self.check_limit.clone(), self.sender.clone());
+        let check = thread::spawn(move || {
+            let request = check::Request { places: &places, saved: &saved, again, stop: &stop_it, limit: &limit };
+            let result = check::run(&request, |progress| {
+                let _ = sender.send(Update::FileCheck(progress));
+            });
+            let _ = sender.send(Update::FileCheckEnded(result));
+        });
+        self.file_check = Some((check, stop));
+    }
+
     /// Ask amdl which songs have Atmos, for the album the highlight rests on. One at a time,
     /// and only with the wrapper ready, as amdl needs it to see the formats.
     fn check_atmos(&mut self, app: &mut App) {
@@ -314,19 +415,34 @@ impl Worker {
         if self.atmos_wish.map(|(id, _)| id) != album_id {
             self.atmos_wish = album_id.map(|id| (id, Instant::now()));
         }
-        let Some((album_id, url)) = wanted else { return };
-        let is_due = app.window() == Some(Window::Songs)
-            || self.atmos_wish.is_some_and(|(_, since)| since.elapsed() >= ATMOS_DELAY);
         let is_free = self.atmos.as_ref().is_none_or(JoinHandle::is_finished);
-        if !is_due || !is_free || app.wrapper != Status::Ready || !app.signed_in {
+        if !is_free || app.wrapper != Status::Ready || !app.signed_in {
             return;
         }
-        app.atmos.insert(album_id, AtmosCheck::Checking);
+        let is_due = app.window() == Some(Window::Songs)
+            || self.atmos_wish.is_some_and(|(_, since)| since.elapsed() >= ATMOS_DELAY);
+        // The rest of the results are checked in the background, but not while downloading, as
+        // both ask Apple for a lot.
+        let is_downloading = app.jobs.iter().any(|job| job.state.is_running());
+        let target = match wanted {
+            Some(wanted) if is_due => Some(wanted),
+            Some(_) => None,
+            None if is_downloading => None,
+            None => app.next_unchecked(),
+        };
+        let Some((album_id, url)) = target else { return };
+        app.checks.insert(album_id, FormatCheck::Checking);
         let (paths, sender) = (self.paths.clone(), self.sender.clone());
         self.atmos = Some(thread::spawn(move || {
             let result = formats::check(&paths, &url);
-            let _ = sender.send(Update::Atmos { album_id, result });
+            let _ = sender.send(Update::Formats { album_id, result });
         }));
+    }
+
+    fn cancel_album_search(&mut self) {
+        if let Some(cancelled) = self.album_search.take() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
     }
 
     fn in_background(&self, work: impl FnOnce() -> Update + Send + 'static) {
@@ -357,7 +473,7 @@ impl Worker {
     /// read, so after the first time this takes a moment.
     fn scan_library(&mut self, app: &App) {
         self.rescan = false;
-        let folders: Vec<_> = [Format::Lossless, Format::Atmos]
+        let folders: Vec<_> = [Format::Lossless, Format::Atmos, Format::Aac]
             .into_iter()
             .filter_map(|format| Some((self.paths.save_dir(format)?, format)))
             .collect();
@@ -410,6 +526,57 @@ impl Worker {
             }
         }
     }
+}
+
+/// Look up the album of each song, one at a time, as Apple limits how fast it may be asked.
+fn find_albums(
+    request: usize,
+    songs: &[(String, String)],
+    storefront: &str,
+    sender: &Sender<Update>,
+    cancelled: &AtomicBool,
+) {
+    const PATIENCE: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(60)];
+    // Waits, unless the search is called off meanwhile.
+    let wait = |time: Duration| {
+        let until = Instant::now() + time;
+        while Instant::now() < until && !cancelled.load(Ordering::Relaxed) {
+            thread::sleep(TICK);
+        }
+        !cancelled.load(Ordering::Relaxed)
+    };
+    let (mut albums, mut missing, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for (done, (name, artist)) in songs.iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut found = search::song_album(name, artist, storefront);
+        for time in PATIENCE {
+            match &found {
+                Err(e) if e.contains("limiting") => {
+                    if !wait(time) {
+                        return;
+                    }
+                    found = search::song_album(name, artist, storefront);
+                }
+                _ => break,
+            }
+        }
+        match found {
+            Ok(Some(album)) => albums.push(album),
+            Ok(None) => missing.push(format!("{name} by {artist}")),
+            Err(e) => {
+                missing.push(format!("{name} by {artist}"));
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
+            }
+        }
+        if sender.send(Update::FindingAlbums { request, done: done + 1 }).is_err() {
+            return;
+        }
+    }
+    let _ = sender.send(Update::Albums { request, albums, missing, errors });
 }
 
 /// Where music is saved, as shown in the settings.

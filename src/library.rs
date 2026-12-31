@@ -26,6 +26,8 @@ pub struct Song {
     /// Seconds since 1970, to tell whether the file changed.
     pub modified: u64,
     pub atmos: bool,
+    /// In amdl's AAC folder.
+    pub aac: bool,
     pub title: String,
     pub artist: String,
     pub album_artist: String,
@@ -41,33 +43,35 @@ pub struct Song {
 pub struct Have {
     pub lossless: bool,
     pub atmos: bool,
+    pub aac: bool,
 }
 
 impl Have {
     pub fn any(self) -> bool {
-        self.lossless || self.atmos
+        self.lossless || self.atmos || self.aac
     }
 
     pub fn has(self, format: Format) -> bool {
         match format {
             Format::Lossless => self.lossless,
             Format::Atmos => self.atmos,
+            Format::Aac => self.aac,
             Format::Video => false,
         }
     }
 
-    /// "L", "A" or "L+A".
-    pub fn letters(self) -> &'static str {
-        match (self.lossless, self.atmos) {
-            (true, true) => "L+A",
-            (true, false) => "L",
-            (false, true) => "A",
-            (false, false) => "",
-        }
+    /// As in "L", "A", "L+A" or "AAC".
+    pub fn letters(self) -> String {
+        let parts = [(self.lossless, "L"), (self.atmos, "A"), (self.aac, "AAC")];
+        parts.iter().filter(|(has, _)| *has).map(|(_, letters)| *letters).collect::<Vec<_>>().join("+")
     }
 
     fn add(&mut self, song: &Song) {
-        if song.atmos { self.atmos = true } else { self.lossless = true }
+        match song.format() {
+            Format::Atmos => self.atmos = true,
+            Format::Aac => self.aac = true,
+            _ => self.lossless = true,
+        }
     }
 }
 
@@ -76,17 +80,19 @@ impl Have {
 pub struct AlbumHave {
     pub lossless: usize,
     pub atmos: usize,
+    pub aac: usize,
 }
 
 impl AlbumHave {
     pub fn most(self) -> usize {
-        self.lossless.max(self.atmos)
+        self.lossless.max(self.atmos).max(self.aac)
     }
 
     /// The formats that have the most songs.
     pub fn formats(self) -> Have {
         let most = self.most();
-        Have { lossless: most > 0 && self.lossless == most, atmos: most > 0 && self.atmos == most }
+        let is_most = |count: usize| most > 0 && count == most;
+        Have { lossless: is_most(self.lossless), atmos: is_most(self.atmos), aac: is_most(self.aac) }
     }
 }
 
@@ -173,6 +179,14 @@ impl Library {
         self.have(found)
     }
 
+    /// Every file of the songs with this title by this artist.
+    pub fn songs_called(&self, artist: &str, title: &str) -> impl Iterator<Item = &Song> {
+        let key = (plain(artist), plain(title));
+        let found = self.by_artist_title.get(&key).into_iter().flatten().map(|i| &self.songs[*i]);
+        // Names of only symbols all look the same when made comparable.
+        found.filter(move |s| (!key.0.is_empty() || s.artist == artist) && (!key.1.is_empty() || s.title == title))
+    }
+
     /// How many songs of an album are there.
     pub fn album(&self, album_id: u64, album_artist: &str, album: &str) -> AlbumHave {
         count(self.album_songs(album_id, album_artist, album).iter().map(|i| &self.songs[*i]))
@@ -239,19 +253,31 @@ impl Library {
 }
 
 impl Song {
+    /// Which of amdl's folders it is in.
+    pub fn format(&self) -> Format {
+        match (self.atmos, self.aac) {
+            (true, _) => Format::Atmos,
+            (false, true) => Format::Aac,
+            (false, false) => Format::Lossless,
+        }
+    }
+
     pub fn album_artist(&self) -> &str {
         if self.album_artist.is_empty() { &self.artist } else { &self.album_artist }
     }
 }
 
 fn count<'a>(songs: impl Iterator<Item = &'a Song>) -> AlbumHave {
-    let mut lossless = HashSet::new();
-    let mut atmos = HashSet::new();
+    let [mut lossless, mut atmos, mut aac] = [(); 3].map(|()| HashSet::new());
     for song in songs {
         let place = (song.disc, song.track, plain(&song.title));
-        if song.atmos { atmos.insert(place) } else { lossless.insert(place) };
+        match song.format() {
+            Format::Atmos => atmos.insert(place),
+            Format::Aac => aac.insert(place),
+            _ => lossless.insert(place),
+        };
     }
-    AlbumHave { lossless: lossless.len(), atmos: atmos.len() }
+    AlbumHave { lossless: lossless.len(), atmos: atmos.len(), aac: aac.len() }
 }
 
 /// Text made comparable: lower case letters and digits only.
@@ -268,8 +294,10 @@ pub fn scan(
     mut progress: impl FnMut(usize),
 ) -> (Vec<Song>, Vec<String>) {
     let old: HashMap<&Path, &Song> = old.iter().map(|song| (song.path.as_path(), song)).collect();
-    let atmos_folders: Vec<&PathBuf> =
-        folders.iter().filter(|(_, f)| *f == Format::Atmos).map(|(dir, _)| dir).collect();
+    let folders_for = |format: Format| -> Vec<&PathBuf> {
+        folders.iter().filter(|(_, f)| *f == format).map(|(dir, _)| dir).collect()
+    };
+    let (atmos_folders, aac_folders) = (folders_for(Format::Atmos), folders_for(Format::Aac));
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     let mut fixed = Vec::new();
@@ -292,12 +320,14 @@ pub fn scan(
     let (sender, results) = mpsc::channel();
     thread::scope(|scope| {
         for _ in 0..READERS {
-            let (next, unknown, sender, atmos_folders) = (&next, &unknown, sender.clone(), &atmos_folders);
+            let (next, unknown, sender) = (&next, &unknown, sender.clone());
+            let (atmos_folders, aac_folders) = (&atmos_folders, &aac_folders);
             scope.spawn(move || {
                 while let Some((path, size, modified)) = unknown.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let read = read_tags(path).map(|mut song| {
                         // The Atmos folder can be inside the other one.
                         song.atmos = atmos_folders.iter().any(|dir| path.starts_with(dir));
+                        song.aac = !song.atmos && aac_folders.iter().any(|dir| path.starts_with(dir));
                         song.size = *size;
                         song.modified = *modified;
                         song.path = path.clone();
@@ -589,7 +619,7 @@ pub mod tests {
         let problems: Vec<_> = problems.iter().filter(|p| !p.starts_with("made readable")).collect();
         assert_eq!(problems.len(), 1, "{problems:?}");
         let library = Library::new(songs.clone());
-        assert_eq!(library.song(5, "Artist", "one"), Have { lossless: true, atmos: true });
+        assert_eq!(library.song(5, "Artist", "one"), Have { lossless: true, atmos: true, aac: false });
         assert_eq!(library.stats.songs, 2);
 
         // Known files are taken from the old index, without reading them.
@@ -611,7 +641,7 @@ pub mod tests {
         assert_eq!(library.song(11, "x", "BLINDING lights!").letters(), "L+A");
         assert_eq!(library.song(99, "Artist", "Blinding Lights").letters(), "L+A", "a single");
         assert!(!library.song(99, "Someone", "Blinding Lights").any());
-        assert_eq!(library.album(11, "", ""), AlbumHave { lossless: 2, atmos: 1 });
+        assert_eq!(library.album(11, "", ""), AlbumHave { lossless: 2, atmos: 1, aac: 0 });
         assert_eq!(library.album(11, "", "").formats().letters(), "L");
         assert_eq!(library.album(42, "artist", "old album").lossless, 1, "by name");
         let stats = library.stats;
@@ -630,7 +660,7 @@ pub mod tests {
         assert_eq!(songs.len(), 1, "one line for both formats");
         let (albums, songs) = library.search("hours");
         assert_eq!(albums.len(), 1);
-        assert_eq!(albums[0].songs, AlbumHave { lossless: 1, atmos: 1 });
+        assert_eq!(albums[0].songs, AlbumHave { lossless: 1, atmos: 1, aac: 0 });
         assert_eq!(songs.len(), 2);
         assert_eq!(library.search("  "), (Vec::new(), Vec::new()));
     }
