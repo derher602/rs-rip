@@ -1,4 +1,4 @@
-//! Turns whatever Apple Music link was pasted into the one form amdl accepts.
+//! Turns whatever Apple Music link was pasted into one plain form.
 
 use url::Url;
 
@@ -103,7 +103,7 @@ pub fn parse(text: &str, default_storefront: &str) -> Result<Link, String> {
     Ok(Link { url: clean_url, kind, id, storefront })
 }
 
-/// amdl needs at least two digits.
+/// Apple's ids have more than one digit.
 fn is_number(id: &str) -> bool {
     id.len() >= 2 && id.chars().all(|c| c.is_ascii_digit())
 }

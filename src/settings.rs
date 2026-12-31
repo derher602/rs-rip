@@ -1,4 +1,4 @@
-//! Choices that are ours rather than amdl's, kept in settings.json.
+//! Choices kept in settings.json.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -18,9 +18,10 @@ pub struct Settings {
     pub covers: Covers,
     /// Don't explain that few players can play Atmos.
     pub hide_atmos_warning: bool,
-    /// What to get instead of Apple's lossless files. amdl's config.yaml has the last say for
-    /// the formats it converts to; AAC is only known here.
+    /// What to get instead of Apple's lossless files.
     pub convert: Convert,
+    /// Keep the downloaded file after converting it.
+    pub keep_original: bool,
     /// Run several downloads at once.
     pub parallel: bool,
 }
@@ -33,6 +34,7 @@ impl Default for Settings {
             covers: Covers::default(),
             hide_atmos_warning: false,
             convert: Convert::default(),
+            keep_original: false,
             parallel: true,
         }
     }
@@ -82,7 +84,7 @@ impl Convert {
             Convert::Mp3 => "Plays on anything, including old players and cars, at about a fifth of the \
                 size. Some quality is lost, and can't be got back by converting again.",
             Convert::Aac => "Apple's own 256 kbps AAC, downloaded as it is rather than converted, so it \
-                sounds as good as lossy gets. Small, and ideal for phones. Saved in amdl's AAC folder.",
+                sounds as good as lossy gets. Small, and ideal for phones. Saved in the AAC folder.",
             Convert::Opus => "The best sound for its size, good for phones and streaming from a server. \
                 Older devices, cars and Apple's apps may not play it.",
             Convert::Wav => "Uncompressed, for editing, DJ software or burning CDs. Very large, and most \
@@ -90,8 +92,19 @@ impl Convert {
         }
     }
 
-    /// The name amdl's convert-format setting has for it, if amdl converts to it.
-    pub fn amdl_format(self) -> Option<&'static str> {
+    /// What a file with this extension was converted to.
+    pub fn from_extension(extension: &str) -> Self {
+        match extension.to_ascii_lowercase().as_str() {
+            "flac" => Convert::Flac,
+            "mp3" => Convert::Mp3,
+            "opus" => Convert::Opus,
+            "wav" => Convert::Wav,
+            _ => Convert::Off,
+        }
+    }
+
+    /// The file extension it is converted to, if lossless downloads are converted to it.
+    pub fn extension(self) -> Option<&'static str> {
         match self {
             Convert::Flac => Some("flac"),
             Convert::Mp3 => Some("mp3"),

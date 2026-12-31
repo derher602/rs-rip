@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -15,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::download::Format;
 
 const READERS: usize = 8;
+/// What songs may have been converted to. Their tags are read with ffprobe.
+const CONVERTED: [&str; 4] = ["flac", "mp3", "opus", "wav"];
+/// Where converted songs keep Apple's id of their album.
+pub const ALBUM_ID_TAG: &str = "APPLE_ALBUM_ID";
 const MAX_ALBUM_HITS: usize = 5;
 const MAX_SONG_HITS: usize = 10;
 
@@ -26,7 +31,7 @@ pub struct Song {
     /// Seconds since 1970, to tell whether the file changed.
     pub modified: u64,
     pub atmos: bool,
-    /// In amdl's AAC folder.
+    /// In the AAC folder.
     pub aac: bool,
     pub title: String,
     pub artist: String,
@@ -34,7 +39,7 @@ pub struct Song {
     pub album: String,
     pub track: u32,
     pub disc: u32,
-    /// Apple's id of the album, when amdl wrote it.
+    /// Apple's id of the album, when the downloader wrote it.
     pub album_id: u64,
 }
 
@@ -179,6 +184,11 @@ impl Library {
         self.have(found)
     }
 
+    /// The song in this file, if it is one of the library's.
+    pub fn song_at(&self, path: &Path) -> Option<&Song> {
+        self.songs.binary_search_by(|song| song.path.as_path().cmp(path)).ok().map(|at| &self.songs[at])
+    }
+
     /// Every file of the songs with this title by this artist.
     pub fn songs_called(&self, artist: &str, title: &str) -> impl Iterator<Item = &Song> {
         let key = (plain(artist), plain(title));
@@ -253,7 +263,7 @@ impl Library {
 }
 
 impl Song {
-    /// Which of amdl's folders it is in.
+    /// Which of the music folders it is in.
     pub fn format(&self) -> Format {
         match (self.atmos, self.aac) {
             (true, _) => Format::Atmos,
@@ -365,7 +375,8 @@ fn find_songs(
         let path = entry.path();
         let Ok(kind) = entry.file_type() else { continue };
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
-        let is_music = matches!(extension.as_str(), "m4a" | "mp4" | "jpg" | "jpeg" | "png" | "lrc" | "ttml");
+        let is_song = extension == "m4a" || CONVERTED.contains(&extension.as_str());
+        let is_music = is_song || matches!(extension.as_str(), "mp4" | "jpg" | "jpeg" | "png" | "lrc" | "ttml");
         if (kind.is_dir() || (kind.is_file() && is_music))
             && let Ok(meta) = entry.metadata()
             && crate::permissions::make_readable(&path, &meta).unwrap_or(false)
@@ -375,7 +386,7 @@ fn find_songs(
         if kind.is_dir() {
             find_songs(&path, files, seen, fixed);
         } else if kind.is_file()
-            && extension == "m4a"
+            && is_song
             && seen.insert(path.clone())
             && let Ok(meta) = entry.metadata()
         {
@@ -385,9 +396,13 @@ fn find_songs(
     }
 }
 
-/// Read the tags of an MP4 file. Only the boxes on the way to the tags are looked at, so the
-/// audio and the cover, which is often larger than all the tags, are skipped.
+/// Read the tags of a song. For MP4 files, only the boxes on the way to the tags are looked at,
+/// so the audio and the cover, which is often larger than all the tags, are skipped.
 pub fn read_tags(path: &Path) -> io::Result<Song> {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+    if CONVERTED.contains(&extension.as_str()) {
+        return read_converted_tags(path);
+    }
     let file = File::open(path)?;
     // Read ahead would fetch megabytes of audio and cover for a few bytes of tags.
     let _ = posix_fadvise(&file, 0, 0, PosixFadviseAdvice::POSIX_FADV_RANDOM);
@@ -418,6 +433,45 @@ pub fn read_tags(path: &Path) -> io::Result<Song> {
         }
     }
     Err(not_tagged())
+}
+
+/// Read the tags of a converted song with ffprobe.
+fn read_converted_tags(path: &Path) -> io::Result<Song> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json"])
+        .arg(crate::check::file_url(path))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("ffprobe is needed to read it ({e})")))?;
+    let not_tagged = || io::Error::new(ErrorKind::InvalidData, "not a song with tags");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| not_tagged())?;
+    // Opus keeps them with the audio stream, the others with the file.
+    let mut tags: HashMap<String, String> = HashMap::new();
+    for place in ["/format/tags", "/streams/0/tags"] {
+        for (key, value) in json.pointer(place).and_then(|t| t.as_object()).into_iter().flatten() {
+            if let Some(value) = value.as_str() {
+                tags.entry(key.to_lowercase()).or_insert_with(|| value.to_string());
+            }
+        }
+    }
+    let get = |keys: &[&str]| keys.iter().find_map(|key| tags.get(*key)).cloned().unwrap_or_default();
+    // As in "3/12".
+    let number = |text: String| text.split('/').next().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+    let song = Song {
+        title: get(&["title"]),
+        artist: get(&["artist"]),
+        album_artist: get(&["album_artist", "albumartist", "album artist"]),
+        album: get(&["album"]),
+        track: number(get(&["track", "tracknumber"])),
+        disc: number(get(&["disc", "discnumber"])),
+        album_id: get(&[&ALBUM_ID_TAG.to_lowercase()]).trim().parse().unwrap_or(0),
+        ..Song::default()
+    };
+    if song.title.is_empty() {
+        return Err(not_tagged());
+    }
+    Ok(song)
 }
 
 const WANTED: [&[u8; 4]; 7] = [b"\xa9nam", b"\xa9ART", b"aART", b"\xa9alb", b"trkn", b"disk", b"plID"];
@@ -596,6 +650,60 @@ pub mod tests {
         fs::write(dir.join("empty.m4a"), b"").unwrap();
         assert_eq!(read_tags(&dir.join("empty.m4a")).unwrap_err().to_string(), "empty file");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn converted_songs_are_read_too() {
+        if crate::check::missing_tool().is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rs-rip-converted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Artist/Album")).unwrap();
+        let song = dir.join("Artist/Album/03. One.m4a");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "alac"])
+            .args(["-metadata", "title=One", "-metadata", "artist=Artist", "-metadata", "album=Album"])
+            .args(["-metadata", "track=3/12", "-metadata", "disc=1/2", "-metadata", "album_artist=Artist"])
+            .arg(&song)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut tagged = fs::read(&song).unwrap();
+        // ffmpeg can't write Apple's album id, so it is added as Hiro does.
+        let id = mp4_box(b"plID", &[&[0, 0, 0, 24][..], b"data", &[0, 0, 0, 21, 0, 0, 0, 0], &77u64.to_be_bytes()].concat());
+        tagged = add_item(&tagged, &id);
+        fs::write(&song, tagged).unwrap();
+        assert_eq!(read_tags(&song).unwrap().album_id, 77);
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut found = Vec::new();
+        for to in [crate::settings::Convert::Flac, crate::settings::Convert::Mp3, crate::settings::Convert::Opus] {
+            let converted = crate::convert::convert(&song, to, true, &stop).unwrap();
+            found.push(read_tags(&converted).unwrap());
+        }
+        fs::remove_file(&song).unwrap();
+        let (songs, problems) = scan(&[(dir.clone(), Format::Lossless)], &[], |_| {});
+        fs::remove_dir_all(&dir).unwrap();
+        for song in &found {
+            assert_eq!((song.title.as_str(), song.album_artist.as_str(), song.track, song.disc, song.album_id), ("One", "Artist", 3, 1, 77));
+        }
+        assert_eq!(songs.len(), 3, "{problems:?}");
+        assert!(Library::new(songs).song(77, "Artist", "One").lossless);
+    }
+
+    /// The file with this item put among its tags.
+    fn add_item(file: &[u8], item: &[u8]) -> Vec<u8> {
+        let at = file.windows(4).position(|w| w == b"ilst").unwrap() - 4;
+        let mut out = file.to_vec();
+        out.splice(at + 8..at + 8, item.iter().copied());
+        // Every box around it grows by as much.
+        for kind in [b"ilst", b"meta", b"udta", b"moov"] {
+            let start = out.windows(4).position(|w| w == kind).unwrap() - 4;
+            let size = u32::from_be_bytes(out[start..start + 4].try_into().unwrap()) + item.len() as u32;
+            out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        out
     }
 
     #[test]

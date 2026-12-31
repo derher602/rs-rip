@@ -4,7 +4,7 @@ mod app;
 mod art;
 mod ui;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -21,16 +21,17 @@ use ratatui::crossterm::execute;
 
 use crate::check::{self, Checks};
 use crate::config::{self, Paths};
-use crate::download::{self, Format, JobState};
+use crate::download::{self, Conversion, Format, JobState};
 use crate::formats;
+use crate::hiro::{self, Status};
 use crate::history::History;
 use crate::import;
 use crate::library::{self, Library};
 use crate::login;
 use crate::playlist;
+use crate::redownload;
 use crate::search;
-use crate::settings::{Convert, Settings};
-use crate::wrapper::{self, Status, Wrapper};
+use crate::settings::Settings;
 use app::{Action, App, FormatCheck, Update, Window};
 use art::Art;
 
@@ -51,17 +52,15 @@ impl Drop for TerminalGuard {
 
 struct Worker {
     paths: Paths,
-    wrapper: Option<Wrapper>,
     /// Running downloads, by job id.
     active: HashMap<usize, download::Handle>,
     sign_in: Option<login::Handle>,
-    /// Abandoned wrapper processes that were already pointed out.
-    reported: HashSet<i32>,
-    was_slow: bool,
     /// The library scan that is running.
     scan: Option<JoinHandle<()>>,
     /// Set when the music folders may have changed.
     rescan: bool,
+    /// Whether damaged files left set aside were looked for.
+    recovered: bool,
     /// The Atmos check that is running.
     atmos: Option<JoinHandle<()>>,
     /// The album the highlight is on, and since when.
@@ -75,9 +74,10 @@ struct Worker {
     sender: Sender<Update>,
 }
 
-pub fn run(paths: Paths, interrupted: &AtomicBool) -> Result<(), String> {
+/// Run the app, searching for `search` first if it is given.
+pub fn run(paths: Paths, interrupted: &AtomicBool, search: Option<String>) -> Result<(), String> {
     // A fresh log each session, so it can't grow forever.
-    let _ = fs::write(paths.amdl_log(), "");
+    let _ = fs::write(paths.downloads_log(), "");
 
     let (sender, updates) = mpsc::channel();
     let history_path = paths.history();
@@ -94,27 +94,23 @@ pub fn run(paths: Paths, interrupted: &AtomicBool) -> Result<(), String> {
         Err(e) => app.add_error(e),
     }
     app.folders = folders(&paths);
-    // config.yaml has the last say on what amdl converts to. AAC is only known to us.
-    let (convert, keep_original) = paths.conversion();
-    app.keep_original = keep_original;
-    if convert != Convert::Off || app.settings.convert != Convert::Aac {
-        app.settings.convert = convert;
+    if let Some(problem) = paths.config_problem() {
+        app.add_error(problem);
+        app.notice = "Your music folders can't be read. Ctrl+L says why".to_string();
     }
     match Library::load(&paths.library()) {
         Ok(library) => app.library = Arc::new(library),
         Err(e) => app.add_error(e),
     }
-    app.signed_in = !login::is_missing(&paths);
-    app.has_token = paths.has_media_user_token();
+    app.signed_in = hiro::is_signed_in(&paths);
+    app.set_hiro(hiro::status(&paths));
     let mut worker = Worker {
         paths,
-        wrapper: None,
         active: HashMap::new(),
         sign_in: None,
-        reported: HashSet::new(),
-        was_slow: false,
         scan: None,
         rescan: true,
+        recovered: false,
         atmos: None,
         atmos_wish: None,
         album_search: None,
@@ -124,8 +120,10 @@ pub fn run(paths: Paths, interrupted: &AtomicBool) -> Result<(), String> {
     };
     app.file_check.missing_tool = check::missing_tool();
     worker.load_checks(&mut app);
-    worker.start_wrapper(&mut app);
-    if !app.signed_in && !app.settings.skip_sign_in {
+    if let Some(text) = search {
+        let action = app.search(text);
+        worker.perform(action, &mut app);
+    } else if !app.signed_in && !app.settings.skip_sign_in && app.hiro == Status::Ready {
         app.open(Window::SignIn);
     }
 
@@ -177,22 +175,6 @@ impl Worker {
     ) -> io::Result<()> {
         let mut log_read: Option<Instant> = None;
         while !interrupted.load(Ordering::Relaxed) {
-            if let Some(wrapper) = &mut self.wrapper {
-                let status = wrapper.poll();
-                if status == Status::Ready && app.wrapper != Status::Ready {
-                    let sender = self.sender.clone();
-                    thread::spawn(move || {
-                        wrapper::region().map(|region| sender.send(Update::Region(region)))
-                    });
-                }
-                app.wrapper_note = wrapper.slow_note();
-                let is_slow = app.wrapper_note.is_some();
-                app.set_wrapper(status);
-                if is_slow && !self.was_slow {
-                    self.report_strays(app);
-                }
-                self.was_slow = is_slow;
-            }
             for update in updates.try_iter() {
                 let signed_in = matches!(update, Update::SignIn(login::Event::Finished(_)));
                 // Files may have been replaced, and other folders chosen.
@@ -205,12 +187,19 @@ impl Worker {
                     if let Some(sign_in) = self.sign_in.take() {
                         sign_in.join();
                     }
-                    app.signed_in = !login::is_missing(&self.paths);
-                    self.start_wrapper(app);
+                    app.signed_in = hiro::is_signed_in(&self.paths);
+                    // The country of the account that signed in.
+                    app.storefront = self.paths.storefront();
                 }
             }
             if let Err(e) = app.history.save_if_changed(&self.paths.history()) {
                 app.add_error(e);
+            }
+            if !app.file_check.verify.is_empty() && app.file_check.running.is_none() {
+                let files = std::mem::take(&mut app.file_check.verify);
+                if app.file_check.missing_tool.is_none() {
+                    self.check_files(files, true, app);
+                }
             }
             self.start_jobs(app);
             if self.rescan && self.scan.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -222,7 +211,7 @@ impl Worker {
             self.check_limit.store(limit, Ordering::Relaxed);
             art.set_mode(app.settings.covers);
             if app.window() == Some(Window::Logs) && log_read.is_none_or(|at| at.elapsed() > LOG_REFRESH) {
-                app.wrapper_log = tail(&self.paths.wrapper_log(), ui::LOG_LINES);
+                app.hiro_log = tail(&self.paths.hiro_log(), ui::LOG_LINES);
                 log_read = Some(Instant::now());
             }
 
@@ -302,7 +291,7 @@ impl Worker {
                     active.cancel();
                 }
             }
-            Action::SaveSettings { folders: new, settings, conversion } => {
+            Action::SaveSettings { folders: new, settings } => {
                 let result = match new {
                     Some([lossless, atmos]) => {
                         self.rescan = true;
@@ -310,13 +299,8 @@ impl Worker {
                     }
                     None => Ok(()),
                 };
-                let result = result.and_then(|()| match conversion {
-                    Some((convert, keep)) => self.paths.set_conversion(convert, keep),
-                    None => Ok(()),
-                });
                 let result = result.and_then(|()| settings.save(&self.paths.settings()));
-                let keep_original = self.paths.conversion().1;
-                app.settings_saved(result, settings, folders(&self.paths), keep_original);
+                app.settings_saved(result, settings, folders(&self.paths));
             }
             Action::CheckFiles { again, folders: new } => {
                 if let Some([lossless, atmos]) = new {
@@ -326,33 +310,31 @@ impl Worker {
                         return;
                     }
                 }
-                self.check_files(again, app);
+                self.check_files(self.music_folders(), again, app);
+            }
+            Action::Redownload { albums, storefront } => {
+                self.in_background(move || {
+                    let (plans, problems) = redownload::plan(&albums, &storefront, &AtomicBool::new(false), |_| {});
+                    Update::Redownload { plans, problems }
+                });
             }
             Action::StopCheck => {
                 if let Some((_, stop)) = &self.file_check {
                     stop.store(true, Ordering::Relaxed);
                 }
             }
-            Action::RestartWrapper => self.start_wrapper(app),
+            Action::CheckHiro => app.set_hiro(hiro::status(&self.paths)),
             Action::SignIn { user, password } => {
-                // A service from elsewhere would keep using the old login.
-                let is_foreign = self.wrapper.as_mut().is_some_and(|w| {
-                    !w.is_ours() && !matches!(w.poll(), Status::Failed(_))
-                });
-                if is_foreign {
-                    let reason = "Another program started the wrapper. Close it first".to_string();
+                if let Status::Failed(reason) = hiro::status(&self.paths) {
                     app.update(Update::SignIn(login::Event::Finished(Err(reason))));
                     return;
                 }
-                app.set_wrapper(Status::Starting);
                 let sender = self.sender.clone();
                 let send = move |event| {
                     let _ = sender.send(Update::SignIn(event));
                 };
-                let service = self.wrapper.take();
-                self.sign_in = Some(login::start(&self.paths, service, user, password, send));
+                self.sign_in = Some(login::start(&self.paths, user, password, send));
             }
-            Action::SaveToken(token) => app.token_saved(self.paths.set_media_user_token(token.as_str())),
             Action::SubmitCode(code) => {
                 if let Some(Err(e)) = self.sign_in.as_ref().map(|s| s.submit_code(&code)) {
                     app.add_error(e);
@@ -389,13 +371,13 @@ impl Worker {
     }
 
     /// Look for damaged files in the background. This only reads the files that are there.
-    fn check_files(&mut self, again: bool, app: &mut App) {
+    fn check_files(&mut self, places: Vec<PathBuf>, again: bool, app: &mut App) {
         if app.file_check.running.is_some() {
             return;
         }
         app.file_check.running = Some((0, 0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (places, saved) = (self.music_folders(), self.paths.checks());
+        let saved = self.paths.checks();
         let (stop_it, limit, sender) = (stop.clone(), self.check_limit.clone(), self.sender.clone());
         let check = thread::spawn(move || {
             let request = check::Request { places: &places, saved: &saved, again, stop: &stop_it, limit: &limit };
@@ -407,8 +389,8 @@ impl Worker {
         self.file_check = Some((check, stop));
     }
 
-    /// Ask amdl which songs have Atmos, for the album the highlight rests on. One at a time,
-    /// and only with the wrapper ready, as amdl needs it to see the formats.
+    /// Ask Hiro which songs have Atmos, for the album the highlight rests on. One at a time, and
+    /// only once signed in, as Hiro needs that to see the formats.
     fn check_atmos(&mut self, app: &mut App) {
         let wanted = app.atmos_wanted();
         let album_id = wanted.as_ref().map(|(id, _)| *id);
@@ -416,7 +398,7 @@ impl Worker {
             self.atmos_wish = album_id.map(|id| (id, Instant::now()));
         }
         let is_free = self.atmos.as_ref().is_none_or(JoinHandle::is_finished);
-        if !is_free || app.wrapper != Status::Ready || !app.signed_in {
+        if !is_free || app.hiro != Status::Ready || !app.signed_in {
             return;
         }
         let is_due = app.window() == Some(Window::Songs)
@@ -452,23 +434,6 @@ impl Worker {
         });
     }
 
-    fn start_wrapper(&mut self, app: &mut App) {
-        self.wrapper = None; // stop the old one before its replacement starts
-        app.wrapper_note = None;
-        self.was_slow = false;
-        self.report_strays(app);
-        if !app.signed_in {
-            return; // it can't do anything yet
-        }
-        match Wrapper::spawn(&self.paths) {
-            Ok(wrapper) => {
-                self.wrapper = Some(wrapper);
-                app.set_wrapper(Status::Starting);
-            }
-            Err(e) => app.set_wrapper(Status::Failed(e)),
-        }
-    }
-
     /// Look through the music folders again in the background. Only new and changed files are
     /// read, so after the first time this takes a moment.
     fn scan_library(&mut self, app: &App) {
@@ -478,7 +443,15 @@ impl Worker {
             .filter_map(|format| Some((self.paths.save_dir(format)?, format)))
             .collect();
         let (old, path, sender) = (app.library.clone(), self.paths.library(), self.sender.clone());
+        let recover = !std::mem::replace(&mut self.recovered, true);
         self.scan = Some(thread::spawn(move || {
+            if recover {
+                let dirs: Vec<PathBuf> = folders.iter().map(|(dir, _)| dir.clone()).collect();
+                let notes = redownload::recover(&dirs, redownload::LEFTOVER_AGE);
+                if !notes.is_empty() {
+                    let _ = sender.send(Update::Leftovers(notes));
+                }
+            }
             let (songs, problems) = library::scan(&folders, &old.songs, |found| {
                 let _ = sender.send(Update::Indexing(found));
             });
@@ -491,15 +464,6 @@ impl Worker {
             }
             let _ = sender.send(Update::Library { library: Arc::new(library), problems });
         }));
-    }
-
-    fn report_strays(&mut self, app: &mut App) {
-        for stray in wrapper::find_strays() {
-            if self.reported.insert(stray.pid) {
-                app.add_error(stray.warning);
-                app.notice = "Found an abandoned wrapper process. Ctrl+L explains".to_string();
-            }
-        }
     }
 
     fn start_jobs(&mut self, app: &mut App) {
@@ -517,7 +481,8 @@ impl Worker {
             let send = move |event| {
                 let _ = sender.send(Update::Download { id, event });
             };
-            match download::start(&self.paths, job, send) {
+            let conversion = Conversion { to: app.settings.convert, keep_original: app.settings.keep_original };
+            match download::start(&self.paths, job, conversion, &[], send) {
                 Ok(handle) => {
                     self.active.insert(id, handle);
                     app.set_job_state(id, JobState::Running);
@@ -598,35 +563,7 @@ fn tail(path: &Path, lines: usize) -> VecDeque<String> {
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..]
         .iter()
-        .map(|line| hide_tokens(&download::strip_controls(line)))
+        .copied()
+        .map(download::strip_controls)
         .collect()
-}
-
-/// The wrapper logs the start of its login tokens. Keep them off the screen.
-fn hide_tokens(line: &str) -> String {
-    line.split(' ')
-        .map(|word| {
-            let name = word.split('=').next().unwrap_or_default();
-            if word.contains('=') && matches!(name.trim_start_matches('('), "dev" | "music") {
-                format!("{name}=<hidden>")
-            } else {
-                word.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tokens_are_hidden() {
-        assert_eq!(
-            hide_tokens("[INFO ] token cache loaded (dev=abc... music=def...)"),
-            "[INFO ] token cache loaded (dev=<hidden> music=<hidden>"
-        );
-        assert_eq!(hide_tokens("request: GET /key?id=1"), "request: GET /key?id=1");
-    }
 }

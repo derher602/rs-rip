@@ -1,4 +1,4 @@
-//! amdl saves songs and covers through temporary files, which are only readable by their owner.
+//! Hiro saves songs through temporary files, which are only readable by their owner.
 //! Music servers such as Navidrome run as another user, so these make them readable again.
 
 use std::fs::{self, Metadata};

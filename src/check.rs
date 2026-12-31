@@ -353,7 +353,7 @@ fn output(command: &mut Command, stop: &AtomicBool) -> io::Result<Option<(String
 }
 
 /// Keeps ffmpeg from reading a name such as "a: b.m4a" as a protocol.
-fn file_url(path: &Path) -> OsString {
+pub fn file_url(path: &Path) -> OsString {
     let mut url = OsString::from("file:");
     url.push(path);
     url

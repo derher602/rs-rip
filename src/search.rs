@@ -76,6 +76,8 @@ pub struct Track {
     /// Apple's id, or for a playlist its place in it.
     pub id: String,
     pub number: u32,
+    /// Only known for songs on an album.
+    pub disc: u32,
     pub name: String,
     pub length: String,
     /// Only known for songs in a playlist.
@@ -96,6 +98,8 @@ struct Entry {
     artist_link_url: String,
     primary_genre_name: String,
     collection_name: String,
+    /// Set when the album's artist isn't the song's, as on "Various Artists" compilations.
+    collection_artist_name: String,
     collection_id: u64,
     collection_view_url: String,
     collection_explicitness: String,
@@ -268,6 +272,7 @@ fn sort_songs(mut entries: Vec<Entry>) -> Vec<Track> {
         Track {
             id: e.track_id.to_string(),
             number: e.track_number,
+            disc: e.disc_number,
             name: e.track_name,
             length: format!("{}:{:02}", seconds / 60, seconds % 60),
             artist: String::new(),
@@ -291,8 +296,15 @@ fn pick_album(entries: Vec<Entry>, name: &str, artist: &str) -> Option<Item> {
     // "A & B" is also found as A's song, or B's.
     let artists: Vec<String> =
         std::iter::once(artist).chain(artist.split(['&', ','])).map(plain).filter(|a| !a.is_empty()).collect();
-    let songs: Vec<Entry> =
-        entries.into_iter().filter(|e| e.wrapper_type == "track" && plain(&e.track_name) == name).collect();
+    // The album must be the artist's own, not a compilation that has the song too.
+    let is_theirs = |e: &Entry| {
+        let album_artist = plain(&e.collection_artist_name);
+        album_artist.is_empty() || artists.contains(&album_artist)
+    };
+    let songs: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| e.wrapper_type == "track" && plain(&e.track_name) == name && is_theirs(e))
+        .collect();
     let at = artists.iter().find_map(|artist| songs.iter().position(|e| plain(&e.artist_name) == *artist))?;
     let found = songs.into_iter().nth(at)?;
     let url = found.collection_view_url.split('?').next().unwrap_or_default().to_string();
@@ -402,6 +414,7 @@ mod tests {
         let found = |name, artist| {
             let json = r#"{"results":[
                 {"wrapperType":"track","trackName":"Hit","artistName":"Other","collectionName":"Covers","collectionId":5,"collectionViewUrl":"https://music.apple.com/us/album/covers/5?i=50&uo=4"},
+                {"wrapperType":"track","trackName":"Hit","artistName":"A","collectionArtistName":"Various Artists","collectionName":"Now 100","collectionId":4,"collectionViewUrl":"https://music.apple.com/us/album/now/4?i=40"},
                 {"wrapperType":"track","trackName":"Hit (Live)","artistName":"A","collectionName":"Live","collectionId":6,"collectionViewUrl":"https://music.apple.com/us/album/live/6?i=60"},
                 {"wrapperType":"track","trackName":"Hit","artistName":"A","collectionName":"Album","collectionId":7,"trackCount":9,"collectionViewUrl":"https://music.apple.com/us/album/album/7?i=70&uo=4"}]}"#;
             pick_album(entries(json), name, artist).map(|item| (item.kind, item.title, item.album_id, item.url))

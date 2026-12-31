@@ -147,6 +147,7 @@ mod tests {
             progress: Default::default(),
             attempt: 0,
             retry: None,
+            replacing: Vec::new(),
         }
     }
 

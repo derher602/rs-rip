@@ -1,15 +1,16 @@
-//! The commands that work on music already on this computer. They need no wrapper, sign-in or
+//! The commands that work on music already on this computer. They need no Hiro, sign-in or
 //! connection.
 
 use std::collections::HashSet;
-use std::io::{self, IsTerminal, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::apple_library::{self, Playlist, Track};
 use crate::args::LocalArgs;
-use crate::check::{self, Checks, Progress};
+use crate::check::{self, Checks, Damaged, Progress};
 use crate::config::Paths;
 use crate::download::Format;
 use crate::library::{self, Library, Song, plain};
@@ -18,6 +19,9 @@ use crate::m3u::{self, Entry, Writer, Written, clock};
 pub fn run(args: &LocalArgs, paths: &Paths, interrupted: &AtomicBool) -> Result<ExitCode, String> {
     if let Some(place) = &args.check_files {
         return check_files(args, place.as_deref(), paths, interrupted);
+    }
+    if let Some(file) = &args.export_damaged {
+        return export_damaged(file, paths);
     }
     if let Some(folder) = &args.folder_playlist {
         let folder = folder.canonicalize().map_err(|e| format!("Cannot open {}: {e}", folder.display()))?;
@@ -110,7 +114,7 @@ fn verb(written: &Written) -> &'static str {
     }
 }
 
-fn folders_only(paths: &Paths) -> Vec<PathBuf> {
+pub fn folders_only(paths: &Paths) -> Vec<PathBuf> {
     music_folders(paths).into_iter().map(|(folder, _)| folder).collect()
 }
 
@@ -122,7 +126,7 @@ fn music_folders(paths: &Paths) -> Vec<(PathBuf, Format)> {
 }
 
 /// The app's index, with what changed since. It isn't saved, as the app may be running.
-fn local_library(paths: &Paths) -> Library {
+pub fn local_library(paths: &Paths) -> Library {
     let old = Library::load(&paths.library()).unwrap_or_default();
     let (songs, _) = library::scan(&music_folders(paths), &old.songs, |_| {});
     Library::new(songs)
@@ -186,6 +190,66 @@ fn check_files(args: &LocalArgs, place: Option<&Path>, paths: &Paths, stop: &Ato
     Ok(if damaged.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+/// Save the damaged files as a list, such as for finding replacements. This checks nothing itself.
+fn export_damaged(file: &Path, paths: &Paths) -> Result<ExitCode, String> {
+    let (count, damaged) = Checks::load(&paths.checks())?.within(&folders_only(paths));
+    if count == 0 {
+        return Err("No files were checked yet. Run --check-files first".to_string());
+    }
+    let library = local_library(paths);
+    if count < library.songs.len() {
+        println!("Only {count} of {} files were checked so far. --check-files checks the rest", library.songs.len());
+    }
+    if damaged.is_empty() {
+        println!("No damaged files found, so there is nothing to save");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let is_table = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    let list = damaged_list(&damaged, &library, is_table);
+    let mut output = File::create_new(file).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => format!("{} is already there. Pick another name or remove it first", file.display()),
+        _ => format!("Cannot create {}: {e}", file.display()),
+    })?;
+    output.write_all(list.as_bytes()).map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    println!("Saved {} damaged files to {}", damaged.len(), file.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn damaged_list(damaged: &[Damaged], library: &Library, is_table: bool) -> String {
+    let mut list = String::new();
+    if is_table {
+        list.push_str("Artist,Title,Album,Format,Problem,File\r\n");
+    }
+    for file in damaged {
+        let song = library.songs.binary_search_by(|song| song.path.cmp(&file.path)).ok().map(|at| &library.songs[at]);
+        let problem = file.problem.text();
+        // Files that aren't in the library, such as FLAC, only have a name.
+        let name = file.path.file_stem().unwrap_or_default().to_string_lossy();
+        if is_table {
+            let [artist, title, album, format] = match song {
+                Some(song) => [&song.artist, &song.title, &song.album, song.format().label()],
+                None => ["", &name, "", ""],
+            };
+            let path = file.path.display().to_string();
+            let fields = [artist, title, album, format, &problem, &path].map(csv_field);
+            list.push_str(&format!("{}\r\n", fields.join(",")));
+        } else {
+            match song {
+                Some(song) => {
+                    let format = song.format().label();
+                    list.push_str(&format!("{} - {} ({}) [{format}]: {problem}\n", song.artist, song.title, song.album));
+                }
+                None => list.push_str(&format!("{name}: {problem}\n")),
+            }
+        }
+    }
+    list
+}
+
+fn csv_field(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+}
+
 /// The files in these folders that are known to be damaged, if those are to be skipped.
 fn damaged_files(args: &LocalArgs, folders: &[PathBuf], paths: &Paths) -> Result<HashSet<PathBuf>, String> {
     if !args.skip_damaged {
@@ -218,6 +282,23 @@ impl Library {
 mod tests {
     use super::*;
     use crate::library::tests::song;
+
+    #[test]
+    fn listing_damaged_files() {
+        let library = Library::new(vec![song("Say \"One\", Two", "Album", 1, false)]);
+        let problem = check::Problem::Short { decoded: 30.0, stated: 200.0 };
+        let known = Damaged { path: library.songs[0].path.clone(), problem: problem.clone() };
+        let other = Damaged { path: "/x/Other.flac".into(), problem };
+        let damaged = [known, other];
+        let table = damaged_list(&damaged, &library, true);
+        let rows: Vec<&str> = table.split("\r\n").collect();
+        assert_eq!(rows.len(), 4, "a header, two files and the end: {table}");
+        assert!(rows[1].starts_with("Artist,\"Say \"\"One\"\", Two\",Album,Lossless,cut short: plays 0:30 of 3:20,"), "{table}");
+        assert_eq!(rows[2], ",Other,,,cut short: plays 0:30 of 3:20,/x/Other.flac");
+        let text = damaged_list(&damaged, &library, false);
+        assert!(text.starts_with("Artist - Say \"One\", Two (Album) [Lossless]: cut short"), "{text}");
+        assert!(text.ends_with("\nOther: cut short: plays 0:30 of 3:20\n"), "{text}");
+    }
 
     #[test]
     fn finding_files() {

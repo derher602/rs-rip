@@ -18,20 +18,19 @@ use crate::download::{Format, Job, JobState, Progress, Song, SongResult};
 use crate::explain::explain;
 use crate::search::{Item, Kind};
 use crate::login::Secret;
-use crate::wrapper::Status;
+use crate::hiro::Status;
 
 /// How many lines of each log are kept.
 pub const LOG_LINES: usize = 200;
 
 const ACCENT: Color = Color::Cyan;
 /// Stands out more than yellow, for things already set up.
-const ORANGE: Color = Color::Indexed(208);
 const SELECTED: Color = Color::Indexed(236);
 const PROMPT: &str = "❯ ";
 const PAGE_WIDTH: u16 = 96;
 const SEARCH_WIDTH: u16 = 72;
 const SIGN_IN_WIDTH: u16 = 64;
-const SIGN_IN_HEIGHT: u16 = 17;
+const SIGN_IN_HEIGHT: u16 = 13;
 /// How many finished downloads the front page shows.
 const RECENT: usize = 8;
 const SEARCH_HEIGHT: u16 = 3;
@@ -383,7 +382,7 @@ fn waiting_text(job: &Job, app: &App) -> Option<String> {
             format!("retrying in {left} s ({} of {})", job.attempt, super::app::RETRIES)
         }
         None if !app.signed_in => "waiting for you to sign in".to_string(),
-        None if app.wrapper != Status::Ready => "waiting for the wrapper".to_string(),
+        None if app.hiro != Status::Ready => "waiting for Hiro".to_string(),
         None => "waiting".to_string(),
     })
 }
@@ -431,10 +430,10 @@ fn download_row(row: &Row, app: &App, width: usize) -> Line<'static> {
             let text = if left > 0 { format!("retrying in {left} s {tries}") } else { format!("retrying {tries}") };
             (text, Color::Yellow)
         }
-        Some(_) => match app.wrapper {
+        Some(_) => match app.hiro {
             Status::Ready => ("waiting".to_string(), Color::DarkGray),
-            Status::Starting => ("waiting for the wrapper".to_string(), Color::DarkGray),
-            Status::Failed(_) => ("wrapper is not running, Ctrl+R".to_string(), Color::Red),
+            Status::Starting => ("waiting for Hiro".to_string(), Color::DarkGray),
+            Status::Failed(_) => ("Hiro can't be run, see Ctrl+L".to_string(), Color::Red),
         },
         None => finished_text(row),
     };
@@ -492,12 +491,13 @@ fn progress_bar(job: &Job, show_format: bool, width: usize) -> Line<'static> {
     let Some(song) = progress.current().or(progress.songs.last()) else { return Line::default() };
     let format = if show_format { format!("{:<9}", job.format.label()) } else { String::new() };
     let start = format!("  {format}{}/{} ", progress.songs.len(), progress.total);
-    let percent = if song.result.is_some() { 100 } else { song.percent.unwrap_or(0) };
+    // Hiro doesn't say how far a song is, so the bar is for the whole job.
+    let percent = (progress.finished() * 100).checked_div(progress.total).unwrap_or(0).min(100);
     let stats = stats(song, width.saturating_sub(start.width() + 6 + 24));
     let room = width.saturating_sub(start.width() + 6 + stats.width());
     let bar_width = room / 2;
     let name_width = room - bar_width;
-    let filled = bar_width * percent as usize / 100;
+    let filled = bar_width * percent / 100;
     let line = vec![
         start.dark_gray(),
         fit(&song.name, name_width.saturating_sub(1)).into(),
@@ -510,11 +510,11 @@ fn progress_bar(job: &Job, show_format: bool, width: usize) -> Line<'static> {
     Line::from(line)
 }
 
-/// Speed, size and quality, leaving out the last ones if they don't fit.
+/// Size and quality, leaving out the quality if it doesn't fit.
 fn stats(song: &Song, width: usize) -> String {
     let mut out = String::new();
     // Padded, so that the bar doesn't change length all the time.
-    for (text, least) in [(&song.speed, 8), (&song.size, 6), (&song.quality, 0)] {
+    for (text, least) in [(&song.size, 6), (&song.quality, 0)] {
         let next = if text.is_empty() { String::new() } else { format!(" {text:<least$}") };
         if out.width() + next.width() > width {
             break;
@@ -603,8 +603,7 @@ fn details_heading(job: &Job) -> Span<'static> {
 fn song_line(song: &Song, width: usize) -> Line<'static> {
     let (sign, text, color) = match &song.result {
         None => {
-            let percent = song.percent.unwrap_or(0);
-            let text = format!("{percent:>3}%{}", stats(song, (width / 2).saturating_sub(4)));
+            let text = format!("saving{}", stats(song, (width / 2).saturating_sub(4)));
             ("▶".fg(ACCENT), text, Color::Reset)
         }
         Some(SongResult::Done) => {
@@ -856,18 +855,14 @@ fn draw_settings(frame: &mut Frame, app: &App) {
     ]));
     let reason = wrap_words(form.convert.reason(), width.saturating_sub(4));
     lines.extend(reason.into_iter().map(|l| Line::from(vec!["    ".into(), l.dark_gray()])));
-    if form.convert.amdl_format().is_some() {
-        lines.push(Line::from(vec!["    ".into(), "amdl converts with ffmpeg, which needs to be installed.".dark_gray()]));
+    if form.convert.extension().is_some() {
+        lines.push(Line::from(vec!["    ".into(), "Converted with ffmpeg, which needs to be installed.".dark_gray()]));
         let tick = if form.keep_original { "[✓] " } else { "[ ] " };
         lines.push(Line::from(vec![
             pointer(form.focus == SettingsForm::KEEP_ORIGINAL),
             tick.fg(ACCENT),
             "Keep the original .m4a files too".into(),
         ]));
-        if !form.keep_original {
-            let note = "Without them, rs-rip can't tell what's already in your library.";
-            lines.extend(wrap_words(note, width.saturating_sub(4)).into_iter().map(|l| Line::from(vec!["    ".into(), l.yellow()])));
-        }
     }
     lines.push(Line::default());
     let (note, color) = if form.error.is_empty() {
@@ -1310,7 +1305,6 @@ fn draw_downloads_window(frame: &mut Frame, app: &App) {
 fn draw_sign_in(frame: &mut Frame, app: &App) {
     let form = &app.sign_in;
     let keys = match form.stage {
-        Stage::Form if form.field == Field::Token => " Tab next field   Enter save token   Esc close ",
         Stage::Form if !app.signed_in => " Enter sign in   Esc continue without signing in ",
         Stage::Form => " Tab next field   Enter sign in   Esc close ",
         Stage::Code(_) => " Enter confirm   Esc cancel ",
@@ -1342,26 +1336,12 @@ fn draw_sign_in(frame: &mut Frame, app: &App) {
             lines.push(Line::default());
             lines.push(field("Password", &hidden(&form.password), form.field == Field::Password));
             lines.push(Line::default());
-            lines.push(field("Token", &hidden(&form.token), form.field == Field::Token));
-            let about_token = if app.has_token {
-                "amdl has a media-user-token. Paste a new one here to replace it."
-            } else {
-                "Optional: amdl's media-user-token, for music videos, lyrics and stations. \
-                 It's the media-user-token cookie of music.apple.com in your browser."
-            };
-            let indent = "             ";
-            let color = if app.has_token { ORANGE } else { Color::DarkGray };
-            for line in wrap_words(about_token, width.saturating_sub(indent.len())) {
-                lines.push(Line::from(vec![indent.into(), line.fg(color)]));
-            }
-            lines.push(Line::default());
-            if !form.message.is_empty() && form.error.is_empty() {
-                lines.extend(wrap_words(&form.message, width).into_iter().map(|l| l.green().into()));
-            } else if form.error.is_empty() {
+            if form.error.is_empty() {
                 let note = if app.signed_in {
-                    "Your password goes straight to the wrapper and isn't saved."
+                    "Signing in again replaces the current sign-in. Your password goes straight to Hiro and isn't saved."
                 } else {
-                    "Needed for downloads only. Your password goes straight to the wrapper and isn't saved."
+                    "Needed for downloads only. Your password goes straight to Hiro and isn't saved. \
+                     Apple will send a code to your devices."
                 };
                 lines.extend(wrap_words(note, width).into_iter().map(|l| l.dark_gray().into()));
             } else {
@@ -1407,10 +1387,22 @@ fn check_status(app: &App) -> (String, Color) {
 fn draw_damaged(frame: &mut Frame, app: &App) {
     let area = window_area(frame);
     let check = &app.file_check;
-    let options: &[&str] = if check.running.is_some() {
-        &[" ↑↓ move   S stop   Esc close (it goes on) ", " S stop   Esc close "]
-    } else {
-        &[" ↑↓ move   S check new and changed files   R check all again   Esc close ", " S check   R all again   Esc ", " Esc "]
+    let options: &[&str] = match (check.running.is_some(), check.damaged.is_empty()) {
+        (true, true) => &[" ↑↓ move   S stop   Esc close (it goes on) ", " S stop   Esc close "],
+        (true, false) => &[
+            " ↑↓ move   Enter download again   A all   S stop   Esc close (it goes on) ",
+            " Enter download again   A all   S stop   Esc ",
+            " S stop   Esc close ",
+        ],
+        (false, true) => {
+            &[" ↑↓ move   S check new and changed files   R check all again   Esc close ", " S check   R all again   Esc ", " Esc "]
+        }
+        (false, false) => &[
+            " ↑↓ move   Enter download again   A all   S check new and changed   R check all again   Esc ",
+            " Enter download again   A all   S check   R all again   Esc ",
+            " Enter again   A all   S check   Esc ",
+            " Esc ",
+        ],
     };
     let keys = options.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
     let block = panel(" Damaged files ".bold(), ACCENT).title_bottom(keys.dark_gray());
@@ -1445,11 +1437,16 @@ fn draw_damaged(frame: &mut Frame, app: &App) {
         .take(room)
         .map(|(i, file)| {
             let is_selected = i == check.selected;
+            let status = if app.is_redownloading(&file.path) {
+                fit("downloading again", problem_width).fg(ACCENT)
+            } else {
+                fit(&file.problem.text(), problem_width).yellow()
+            };
             let row = Line::from(vec![
                 if is_selected { "▸ ".fg(ACCENT) } else { "  ".into() },
                 fit(&song_label(app, &file.path), name_width).into(),
                 "  ".into(),
-                fit(&file.problem.text(), problem_width).yellow(),
+                status,
             ]);
             if is_selected { row.bg(SELECTED).bold() } else { row }
         })
@@ -1479,8 +1476,8 @@ fn draw_logs(frame: &mut Frame, app: &App) {
     let inner = window(frame, area, block);
     let sections = [
         ("Errors", &app.errors, Color::Red),
-        ("Downloader (app/amdl.log)", &app.output, Color::Reset),
-        ("Wrapper (app/wrapper.log)", &app.wrapper_log, Color::Reset),
+        ("Downloads (app/downloads.log)", &app.output, Color::Reset),
+        ("Signing in (app/hiro.log)", &app.hiro_log, Color::Reset),
     ];
     let areas: [Rect; 3] = Layout::vertical([Constraint::Fill(1); 3]).areas(inner);
     for ((title, log, color), area) in sections.into_iter().zip(areas) {
@@ -1522,12 +1519,12 @@ fn last_lines(log: &VecDeque<String>, width: usize, room: usize) -> Vec<String> 
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let (color, text) = match &app.wrapper {
-        _ if !app.signed_in && !app.sign_in.is_active() => (Color::Yellow, "not signed in"),
-        Status::Starting if app.sign_in.is_active() => (Color::Yellow, "signing in"),
-        Status::Starting => (Color::Yellow, app.wrapper_note.as_deref().unwrap_or("wrapper starting")),
-        Status::Ready => (Color::Green, "wrapper ready"),
-        Status::Failed(_) => (Color::Red, "wrapper stopped (Ctrl+R)"),
+    let (color, text) = match &app.hiro {
+        Status::Failed(_) => (Color::Red, "Hiro is not installed (Ctrl+R)"),
+        _ if app.sign_in.is_active() => (Color::Yellow, "signing in"),
+        _ if !app.signed_in => (Color::Yellow, "not signed in"),
+        Status::Starting => (Color::Yellow, "starting"),
+        Status::Ready => (Color::Green, "ready"),
     };
     let mut status = vec![" ● ".fg(color), text.to_string().into()];
     if app.error_count > 0 {
@@ -1671,17 +1668,6 @@ mod tests {
         ctrl(&mut app, 'a');
         assert_shows(&screen(&app, 100, 30), &["Adds 12 downloads", "may get you rate", "Turning off parallel"]);
         press(&mut app, KeyCode::Esc);
-
-        let mut app = new_app();
-        app.has_token = true;
-        ctrl(&mut app, 's');
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| draw(frame, &app, None)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let text = terminal.backend().to_string();
-        let (y, line) = text.lines().enumerate().find(|(_, l)| l.contains("amdl has a media-user-token")).unwrap();
-        let x = line.find("amdl has").map(|at| line[..at].chars().count() - 1).unwrap();
-        assert_eq!(buffer[(x as u16, y as u16)].fg, ORANGE);
     }
 
     #[test]
@@ -1729,7 +1715,7 @@ mod tests {
 
     fn downloading() -> App {
         let mut app = searched();
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Enter);
@@ -1749,8 +1735,6 @@ mod tests {
                     name: "03. Name".into(),
                     quality: "24-bit / 48000 Hz".into(),
                     size: "37 MB".into(),
-                    speed: "9.3 MB/s".into(),
-                    percent: Some(68),
                     result: None,
                 },
             ],
@@ -1778,7 +1762,7 @@ mod tests {
     #[test]
     fn front_page() {
         let text = screen(&new_app(), 90, 24);
-        assert_shows(&text, &["Search or paste a link", " Lossless ", "wrapper starting"]);
+        assert_shows(&text, &["Search or paste a link", " Lossless ", "starting"]);
         assert_shows(&text, &LOGO);
         let row = |part: &str| text.lines().position(|l| l.contains(part)).unwrap();
         assert!(row(LOGO[3]) < row("Search or paste"), "the logo is above the search box");
@@ -1807,7 +1791,7 @@ mod tests {
             &text,
             &["Downloads", "2 of 4 done", "Lossless ✓  Atmos –", "no Atmos version", "Lossless ▶  Atmos ·", "just now", LOGO[0]],
         );
-        assert_shows(&text, &["3/4 03. Name", "━━━", " 68%", "9.3 MB/s", "37 MB", "24-bit / 48000 Hz"]);
+        assert_shows(&text, &["3/4 03. Name", "━━━", " 50%", "37 MB", "24-bit / 48000 Hz"]);
         assert!(!text.contains("SONGS"));
     }
 
@@ -1843,7 +1827,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Down);
         let text = screen(&app, 100, 30);
-        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "3/4 03. Name", " 68%", "1 more to go", "Ctrl+X cancel"]);
+        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "3/4 03. Name", " 50%", "1 more to go", "Ctrl+X cancel"]);
         assert_shows(&text, &["of 84 done · 1 running · 41 in history", "album 1039"]);
         for _ in 0..10 {
             press(&mut app, KeyCode::PageDown);
@@ -1852,7 +1836,7 @@ mod tests {
         for (width, height) in [(200, 60), (80, 24), (40, 12), (30, 8)] {
             assert_shows(&screen(&app, width, height), &["Esc close"]);
         }
-        assert_shows(&screen(&app, 50, 14), &["Small: 60×18 is best"]);
+        assert_shows(&screen(&app, 50, 14), &["60×18"]);
         assert_shows(&screen(&app, 100, 17), &["Small window 100×17: some parts are hidden"]);
         assert!(!screen(&app, 100, 18).contains("Small window"));
         assert_shows(&screen(&app, 20, 8), &["Window too small", "(20×8)"]);
@@ -1883,7 +1867,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         ctrl(&mut app, 'd');
         let text = screen(&app, 100, 30);
-        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "30 MB", "▶ 03. Name", "68%", "1 more to go", "ATMOS  waiting"]);
+        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "30 MB", "▶ 03. Name", "saving", "1 more to go", "ATMOS  waiting"]);
         app.jobs[2].progress.songs = vec![Song { name: "Song".into(), ..Song::default() }; 99];
         app.jobs[2].progress.songs[98].name = "Current".into();
         assert_shows(&screen(&app, 80, 24), &["Current"]);
@@ -1922,8 +1906,6 @@ mod tests {
     #[test]
     fn warnings_in_the_footer() {
         let mut app = new_app();
-        app.wrapper_note = Some("wrapper is taking longer than usual (24s)".into());
-        assert_shows(&screen(&app, 100, 30), &["longer than usual (24s)", "Ctrl+C quit"]);
         app.signed_in = false;
         assert_shows(&screen(&app, 100, 30), &["not signed in"]);
         app.paste("https://music.apple.com/us/album/11");
@@ -1947,7 +1929,7 @@ mod tests {
         let mut app = downloading();
         press(&mut app, KeyCode::Esc);
         let text = screen(&app, 60, 15);
-        assert_shows(&text, &["Search or paste", "❯ name", "68%", "wrapper ready"]);
+        assert_shows(&text, &["Search or paste", "❯ name", "50%", "ready"]);
         type_text(&mut app, &"夜".repeat(80));
         ctrl(&mut app, 'd');
         ctrl(&mut app, 'p');
@@ -1996,7 +1978,7 @@ mod tests {
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         let text = screen(&app, 100, 32);
-        assert_shows(&text, &["Lossless downloads  ‹ MP3 ›", "a fifth of the", "Keep the original .m4a", "ffmpeg", "can't tell what's"]);
+        assert_shows(&text, &["Lossless downloads  ‹ MP3 ›", "a fifth of the", "Keep the original .m4a", "ffmpeg"]);
         press(&mut app, KeyCode::Right);
         let text = screen(&app, 100, 32);
         assert_shows(&text, &["‹ AAC ›", "Apple's own 256 kbps AAC"]);
@@ -2005,9 +1987,9 @@ mod tests {
 
         ctrl(&mut app, 's');
         press(&mut app, KeyCode::Up);
-        app.paste("secret-token");
+        app.paste("secret-word");
         let text = screen(&app, 100, 30);
-        assert_shows(&text, &["Token      ❯ ••••", "media-user-token cookie", "Enter save token"]);
+        assert_shows(&text, &["Password   ❯ ••••", "straight to Hiro"]);
         assert!(!text.contains("secret"));
         press(&mut app, KeyCode::Esc);
 
@@ -2069,7 +2051,7 @@ mod tests {
         app.update(Update::FileCheck(check::Progress::Checked { path: path.clone(), problem }));
         let text = screen(&app, 100, 30);
         assert_shows(&text, &["1,001 of 6,160 checked, 1 damaged", "▸ Artist - One", "4 errors, first at 0:54", "S stop"]);
-        assert_shows(&text, &[&path.display().to_string()]);
+        assert_shows(&text, &[&path.display().to_string(), "Enter download again   A all"]);
         for (width, height) in [(30, 8), (45, 12), (60, 18), (200, 60)] {
             screen(&app, width, height);
         }
@@ -2091,15 +2073,31 @@ mod tests {
         app.update(Update::Results { request, artist: None, items: Vec::new(), errors: Vec::new() });
         let text = screen(&app, 140, 30);
         assert!(text.lines().any(|l| l.contains("✓ L") && l.contains(" ! ")), "marked, and still in the library");
+
+        app.file_check.missing_tool = None;
+        ctrl(&mut app, 'e');
+        app.jobs.push(crate::download::Job {
+            id: 0,
+            title: "Album".into(),
+            url: "https://music.apple.com/us/album/11".into(),
+            picked: vec!["12".into()],
+            format: crate::download::Format::Lossless,
+            state: JobState::Waiting,
+            progress: Default::default(),
+            attempt: 0,
+            retry: None,
+            replacing: vec![path.clone()],
+        });
+        assert_shows(&screen(&app, 100, 30), &["▸ Artist - One", "downloading again", "R all again"]);
     }
 
     #[test]
     fn logs() {
         let mut app = downloading();
-        app.set_wrapper(Status::Failed(format!("Wrapper stopped {}the end", "x".repeat(90))));
+        app.set_hiro(Status::Failed(format!("Hiro isn't installed {}the end", "x".repeat(90))));
         app.open(Window::Logs);
         let text = screen(&app, 80, 20);
-        assert_shows(&text, &["the end", "1 error", "wrapper stopped"]);
+        assert_shows(&text, &["the end", "1 error", "Hiro is not installed"]);
     }
 
     #[test]
