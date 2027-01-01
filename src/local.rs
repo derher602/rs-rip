@@ -273,7 +273,7 @@ impl Library {
                 Format::Aac => 1,
                 _ => 2,
             };
-            (plain(&song.album) != album, format)
+            (plain(song.album_name()) != album, format)
         })
     }
 }

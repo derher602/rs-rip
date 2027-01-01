@@ -65,6 +65,12 @@ pub fn parse(text: &str, default_storefront: &str) -> Result<Link, String> {
         default_storefront.to_string()
     };
 
+    // Playlists in someone's library have no public address, and Hiro can't read them.
+    if parts.first() == Some(&"library") {
+        return Err("That link is to something in your library, which only you can see. In Apple Music, \
+            use Share Playlist > Copy Link and paste that link, or open your exported Library.xml with Ctrl+F"
+            .to_string());
+    }
     let unsupported = || {
         format!("{text} is not a song, album, artist, playlist, music video or station link")
     };
@@ -189,6 +195,9 @@ mod tests {
             "https://music.apple.com/us/playlist/name/1234567",
         ] {
             assert!(parse(input, "us").is_err(), "{input}");
+        }
+        for input in ["https://music.apple.com/library/playlist/p.abc", "music.apple.com/us/library/playlist/p.abc"] {
+            assert!(parse(input, "us").unwrap_err().contains("Share Playlist"), "{input}");
         }
     }
 

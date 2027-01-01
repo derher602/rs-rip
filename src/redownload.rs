@@ -63,7 +63,7 @@ pub fn albums(files: &[PathBuf], library: &Library) -> (Vec<Album>, Vec<String>)
                 let format = song.format();
                 let album = albums.entry((song.album_id, format.label())).or_insert_with(|| Album {
                     id: song.album_id,
-                    name: song.album.clone(),
+                    name: song.album_name().to_string(),
                     format,
                     songs: Vec::new(),
                 });

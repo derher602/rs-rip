@@ -20,6 +20,7 @@ mod link;
 mod login;
 mod search;
 mod settings;
+mod tags;
 mod tui;
 
 use std::io::{self, IsTerminal};

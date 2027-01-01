@@ -108,6 +108,7 @@ pub fn draw(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
             Window::Logs => draw_logs(frame, app),
             Window::SignIn => draw_sign_in(frame, app),
             Window::Import => draw_import(frame, app),
+            Window::MyPlaylists => draw_my_playlists(frame, app),
             Window::Discography => draw_discography(frame, app),
             Window::AtmosOnly => draw_atmos_only(frame, app),
             Window::BigBatch => draw_big_batch(frame, app),
@@ -698,12 +699,18 @@ fn draw_songs(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
         frame.render_widget(Paragraph::new("Loading songs...".yellow()).centered(), centered(inner, inner.width, 1));
         return;
     }
+    let what = if picker.whole_albums { "the albums of the ticked songs" } else { "the ticked songs on Apple Music" };
     let problem = match picker.finding {
         Some((done, total)) if total >= 2 * BIG_BATCH => format!(
-            "Finding the albums of the ticked songs: {done} of {total}... Apple's search only takes a few \
+            "Finding {what}: {done} of {total}... Apple's search only takes a few \
              songs a minute, so this takes a while and may pause when it says to slow down. Esc stops"
         ),
-        Some((done, total)) => format!("Finding the albums of the ticked songs: {done} of {total}... Esc stops"),
+        Some((done, total)) => format!("Finding {what}: {done} of {total}... Esc stops"),
+        None if picker.from_file.is_some() && picker.problem.is_empty() => {
+            "Enter finds the ticked songs on Apple Music and gets them into their albums' folders. Ctrl+W gets \
+             their whole albums instead."
+                .to_string()
+        }
         None if picker.is_playlist() && picker.problem.is_empty() => {
             "Enter gets the ticked songs in the playlist's folder. Ctrl+W gets their whole albums instead.".to_string()
         }
@@ -798,7 +805,7 @@ fn draw_pasted(frame: &mut Frame, app: &App) {
 fn draw_settings(frame: &mut Frame, app: &App) {
     let Some(form) = &app.form else { return };
     let page = body(frame.area());
-    let area = centered(page, 84, 27);
+    let area = centered(page, 84, 28);
     let keys = match (form.focus == SettingsForm::CHECK_FILES, app.file_check.running.is_some()) {
         (true, false) => [" ↑↓ move   Enter start checking   Esc cancel ", " Enter start   Esc cancel "],
         (true, true) => [" ↑↓ move   Enter stop checking   Esc cancel ", " Enter stop   Esc cancel "],
@@ -847,6 +854,13 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         format!("Parallel downloads ({MAX_RUNNING} at once)").into(),
         "  Off is slower, but Apple is less likely to limit you".dark_gray(),
     ]));
+    let tick = if form.atmos_album { "[✓] " } else { "[ ] " };
+    lines.push(Line::from(vec![
+        pointer(form.focus == SettingsForm::ATMOS_ALBUM),
+        tick.fg(ACCENT),
+        "Name Atmos albums \"Album (Atmos)\"".into(),
+        shorten("  So players keep them apart from lossless", width.saturating_sub(33)).dark_gray(),
+    ]));
     lines.push(Line::default());
     lines.push(Line::from(vec![
         pointer(form.focus == SettingsForm::CONVERT),
@@ -883,8 +897,9 @@ fn draw_import(frame: &mut Frame, app: &App) {
     let block = panel(" Download a list of links ".bold(), ACCENT).title_bottom(keys.dark_gray());
     let inner = window(frame, area, block);
     let width = inner.width as usize;
+    let about = "A text file with Apple Music links, or a Library.xml exported from Apple Music for its playlists";
     let mut lines = vec![
-        "A text file with Apple Music links, one or more per line".dark_gray().into(),
+        shorten(about, width).dark_gray().into(),
         Line::default(),
         Line::from(vec![
             "❯ ".fg(ACCENT).bold(),
@@ -900,6 +915,57 @@ fn draw_import(frame: &mut Frame, app: &App) {
     };
     lines.extend(wrap_words(note, width).into_iter().map(|l| Line::from(l.fg(color))));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_my_playlists(frame: &mut Frame, app: &App) {
+    let area = window_area(frame);
+    let keys = [" ↑↓ move   type to filter   Enter choose songs   Esc back ", " Enter   Esc "];
+    let keys = keys.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
+    let mine = &app.my_playlists;
+    let block = panel(" Your playlists ".bold(), ACCENT).title_bottom(keys.dark_gray());
+    let inner = window(frame, area, block);
+    let width = inner.width as usize;
+    let [top, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+    let filter = if mine.filter.is_empty() {
+        Line::from("From your exported library. Type to find one; songs you have are counted with ✓".dark_gray())
+    } else {
+        Line::from(vec!["❯ ".fg(ACCENT).bold(), text_end(&mine.filter, width.saturating_sub(3)).into(), "█".fg(ACCENT)])
+    };
+    frame.render_widget(filter, Rect { height: top.height.min(1), ..top });
+
+    let listed = mine.listed();
+    if listed.is_empty() {
+        frame.render_widget(Paragraph::new("No playlist has that in its name".yellow()).centered(), list);
+        return;
+    }
+    const COUNT: usize = 16;
+    let name_width = width.saturating_sub(COUNT + 4);
+    let room = list.height as usize;
+    let start = scroll(mine.selected, listed.len(), room);
+    let rows: Vec<Line> = listed
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(room)
+        .map(|(at, index)| {
+            let playlist = &mine.playlists[*index];
+            let (have, total) = (app.owned_of(playlist), playlist.tracks.len());
+            let count = match have {
+                0 => format!("{:>COUNT$}", format!("{total} song{}", if total == 1 { "" } else { "s" })).dark_gray(),
+                have if have == total => format!("{:>COUNT$}", format!("✓ {have}/{total}")).green(),
+                have => format!("{:>COUNT$}", format!("◐ {have}/{total}")).fg(ACCENT),
+            };
+            let is_selected = at == mine.selected;
+            let row = Line::from(vec![
+                if is_selected { "▸ ".fg(ACCENT) } else { "  ".into() },
+                fit(&playlist.name, name_width).into(),
+                "  ".into(),
+                count,
+            ]);
+            if is_selected { row.bg(SELECTED).bold() } else { row }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), list);
 }
 
 fn draw_discography(frame: &mut Frame, app: &App) {
@@ -1379,7 +1445,11 @@ fn check_status(app: &App) -> (String, Color) {
         None if check.checked == 0 => ("nothing checked yet".to_string(), Color::DarkGray),
         None => {
             let color = if check.damaged.is_empty() { Color::Green } else { Color::Yellow };
-            (format!("{} checked, {damaged} damaged", thousands(check.checked)), color)
+            let mut text = format!("{} checked, {damaged} damaged", thousands(check.checked));
+            if check.ignored > 0 {
+                text.push_str(&format!(", {} that play fine not listed (U lists them)", thousands(check.ignored)));
+            }
+            (text, color)
         }
     }
 }
@@ -1398,9 +1468,10 @@ fn draw_damaged(frame: &mut Frame, app: &App) {
             &[" ↑↓ move   S check new and changed files   R check all again   Esc close ", " S check   R all again   Esc ", " Esc "]
         }
         (false, false) => &[
-            " ↑↓ move   Enter download again   A all   S check new and changed   R check all again   Esc ",
-            " Enter download again   A all   S check   R all again   Esc ",
-            " Enter again   A all   S check   Esc ",
+            " ↑↓ move   Enter download again   A all   I plays fine   Shift+I all   S check new and changed   R check all again   Esc ",
+            " ↑↓ move   Enter download again   A all   I plays fine   Shift+I all   S check   R all again   Esc ",
+            " Enter again   A all   I plays fine   Shift+I all   S check   R all again   Esc ",
+            " Enter again   A all   I fine   S check   Esc ",
             " Esc ",
         ],
     };
@@ -1655,6 +1726,24 @@ mod tests {
         for expected in expected {
             assert!(text.contains(expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn your_playlists() {
+        use crate::apple_library::{Playlist, Track};
+        let mut app = new_app();
+        app.library = std::sync::Arc::new(crate::library::Library::new(vec![crate::library::tests::song("Have", "Album", 22, false)]));
+        let track = |name: &str| Track { name: name.into(), artist: "Artist".into(), ..Track::default() };
+        let playlists = vec![
+            Playlist { name: "Road trip".into(), tracks: vec![track("Have"), track("New")] },
+            Playlist { name: "Gym".into(), tracks: vec![track("Have")] },
+            Playlist { name: "Sleep".into(), tracks: vec![track("New")] },
+        ];
+        app.update(Update::LibraryPlaylists(Ok(playlists)));
+        let text = screen(&app, 100, 30);
+        assert_shows(&text, &[" Your playlists ", "▸ Road trip", "◐ 1/2", "✓ 1/1", "     1 song ", "Enter choose songs"]);
+        type_text(&mut app, "x");
+        assert_shows(&screen(&app, 100, 30), &["No playlist has that in its name"]);
     }
 
     #[test]
@@ -2063,8 +2152,14 @@ mod tests {
         press(&mut app, KeyCode::Down);
         assert_shows(&screen(&app, 100, 30), &["Enter stop checking"]);
         app.update(Update::FileCheckEnded(Ok(())));
+        app.file_check.checked = 1001;
+        app.file_check.ignored = 2;
         app.file_check.missing_tool = Some("ffmpeg");
         assert_shows(&screen(&app, 100, 30), &["needs ffmpeg, which isn't installed"]);
+        press(&mut app, KeyCode::Esc);
+        app.file_check.missing_tool = None;
+        ctrl(&mut app, 'e');
+        assert_shows(&screen(&app, 140, 30), &["1,001 checked, 1 damaged, 2 that play fine not listed (U lists them)", "I plays fine   Shift+I all"]);
         press(&mut app, KeyCode::Esc);
 
         type_text(&mut app, "one");
