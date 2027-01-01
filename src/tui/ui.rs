@@ -1,6 +1,7 @@
 //! Draws the app's state: a front page, with windows on top of it.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::Instant;
 
 use ratatui::Frame;
@@ -11,22 +12,25 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use ratatui_image::{Image, protocol::Protocol};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{AtmosCheck, App, Choice, Owned, Part, Row, Stage, Window, list_lines};
+use super::app::{App, BIG_BATCH, Choice, Field, FormatCheck, MAX_RUNNING, Owned, Part, Row, SettingsForm, Stage, Window, list_lines};
 use super::art;
 use crate::download::{Format, Job, JobState, Progress, Song, SongResult};
 use crate::explain::explain;
-use crate::wrapper::Status;
+use crate::search::{Item, Kind};
+use crate::login::Secret;
+use crate::hiro::Status;
 
 /// How many lines of each log are kept.
 pub const LOG_LINES: usize = 200;
 
 const ACCENT: Color = Color::Cyan;
+/// Stands out more than yellow, for things already set up.
 const SELECTED: Color = Color::Indexed(236);
 const PROMPT: &str = "❯ ";
 const PAGE_WIDTH: u16 = 96;
 const SEARCH_WIDTH: u16 = 72;
 const SIGN_IN_WIDTH: u16 = 64;
-const SIGN_IN_HEIGHT: u16 = 12;
+const SIGN_IN_HEIGHT: u16 = 13;
 /// How many finished downloads the front page shows.
 const RECENT: usize = 8;
 const SEARCH_HEIGHT: u16 = 3;
@@ -37,6 +41,8 @@ const CHECKS_WIDTH: usize = 19;
 const COVER_MIN_WIDTH: u16 = 76;
 /// Room for "✓ 12/12 L+A" in the results.
 const MARK_WIDTH: usize = 12;
+/// Room for "24/192 Atmos" in the results.
+const QUALITY_WIDTH: usize = 13;
 
 const LOGO: [&str; 4] = [
     "█▀▀▄ ▄▀▀▀      █▀▀▄ ▀ ▄▄▄  ",
@@ -52,6 +58,8 @@ const GOOD_SIZE: (u16, u16) = (60, 18);
 /// Below this, nothing useful fits.
 const LEAST_SIZE: (u16, u16) = (30, 8);
 
+const VERSION: &str = concat!(" v", env!("CARGO_PKG_VERSION"));
+
 pub fn draw(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
     let area = frame.area();
     if area.width < LEAST_SIZE.0 || area.height < LEAST_SIZE.1 {
@@ -62,8 +70,14 @@ pub fn draw(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
         frame.render_widget(Paragraph::new(lines), centered(area, area.width, height));
         return;
     }
-    let [bar, page] = [Rect { height: area.height.min(1), ..area }, body(area)];
+    let [bar, mut page] = [Rect { height: area.height.min(1), ..area }, body(area)];
     draw_top_bar(frame, app, bar);
+    // The version gets the bottom line to itself, unless the window is too short to spare one.
+    if area.height >= 20 {
+        page.height -= 1;
+        let line = Rect { y: area.bottom() - 1, height: 1, ..area };
+        frame.render_widget(Line::from(VERSION.dark_gray()), line);
+    }
     let page = centered(page, PAGE_WIDTH, page.height);
 
     let width = page.width.saturating_sub(4) as usize;
@@ -95,6 +109,9 @@ pub fn draw(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
             Window::SignIn => draw_sign_in(frame, app),
             Window::Import => draw_import(frame, app),
             Window::Discography => draw_discography(frame, app),
+            Window::AtmosOnly => draw_atmos_only(frame, app),
+            Window::BigBatch => draw_big_batch(frame, app),
+            Window::Damaged => draw_damaged(frame, app),
         }
     }
     if app.confirm_quit {
@@ -158,7 +175,11 @@ fn window(frame: &mut Frame, area: Rect, block: Block) -> Rect {
 
 fn format_tabs(app: &App) -> Line<'static> {
     let mut tabs: Vec<Span> = vec![" ".into()];
+    if app.choice == Choice::Atmos {
+        tabs.push("plays on few devices ".yellow());
+    }
     for (choice, name) in Choice::ALL {
+        let name = if name == "Lossless" { app.settings.stereo_format().label() } else { name };
         tabs.push(if choice == app.choice {
             format!(" {name} ").fg(Color::Black).bg(ACCENT).bold()
         } else {
@@ -184,8 +205,12 @@ fn draw_hero(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(hero);
     if let Some(text) = about_library.filter(|_| stats_height > 0) {
-        let text = shorten(&text, stats.width as usize);
-        frame.render_widget(Line::from(text.dark_gray()).centered(), stats);
+        let damaged = match app.file_check.damaged.len() {
+            0 => String::new(),
+            count => format!(" · {} damaged", thousands(count)),
+        };
+        let text = shorten(&text, (stats.width as usize).saturating_sub(damaged.width()));
+        frame.render_widget(Line::from(vec![text.dark_gray(), damaged.yellow()]).centered(), stats);
     }
 
     let mut block = panel(" Search or paste a link ".bold(), ACCENT).title(format_tabs(app));
@@ -268,9 +293,19 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// "2 of 5 done", for what was added since the queue was last empty.
+/// As in "2 of 5 done · 2 running · 1 waiting".
 fn batch_count(app: &App) -> String {
     let (done, total) = app.batch;
-    format!("{done} of {total} done ")
+    let running = app.jobs.iter().filter(|j| j.state.is_running()).count();
+    let waiting = app.jobs.iter().filter(|j| j.state == JobState::Waiting).count();
+    let mut text = format!("{done} of {total} done");
+    if running > 0 {
+        text.push_str(&format!(" · {running} running"));
+    }
+    if waiting > 0 {
+        text.push_str(&format!(" · {waiting} waiting"));
+    }
+    text + " "
 }
 
 /// Queued downloads, then the most recent finished ones.
@@ -300,24 +335,31 @@ fn reason_line(row: &Row, width: usize) -> Option<Line<'static>> {
 /// One line of the downloads window, where running downloads show every song.
 fn list_line(row: &Row, part: Part, app: &App, width: usize) -> Line<'static> {
     let job = |format: Format| row.jobs.iter().find(|job| job.format == format);
+    let branches = row.branches(part);
     let indented = |line: Line<'static>| {
-        let mut spans = vec![Span::raw("    ")];
+        let mut spans = vec![Span::raw(branches.clone()).dark_gray()];
         spans.extend(line.spans);
         Line::from(spans)
     };
-    let room = width.saturating_sub(4);
+    let room = width.saturating_sub(branches.width());
     let line = match part {
         Part::Download => Some(download_row(row, app, width)),
-        Part::Reason => reason_line(row, width),
+        Part::Reason => row.records.iter().find(|r| r.state.is_problem()).map(|record| {
+            let reason = explain(record.format, &record.state, &record.failures);
+            indented(shorten(&reason, room).dark_gray().into())
+        }),
         Part::Heading(format) => job(format).map(|job| {
-            let heading = details_heading(job);
-            indented(shorten(&heading.content, room).fg(ACCENT).into())
+            let heading = match waiting_text(job, app) {
+                Some(text) => format!("{}  {text}", job.format.label().to_uppercase()),
+                None => details_heading(job).content.to_string(),
+            };
+            let color = if job.state.is_running() { ACCENT } else { Color::DarkGray };
+            indented(shorten(&heading, room).fg(color).into())
         }),
         Part::Song(format, index) => job(format).and_then(|job| {
             let song = job.progress.songs.get(index)?;
             Some(match song.result {
-                // Starts with its number, so it needs less space in front.
-                None => progress_bar(job, false, width),
+                None => indented(progress_bar(job, false, room)),
                 Some(_) => indented(song_line(song, room)),
             })
         }),
@@ -327,6 +369,22 @@ fn list_line(row: &Row, part: Part, app: &App, width: usize) -> Line<'static> {
         }),
     };
     line.unwrap_or_default()
+}
+
+/// What a download that hasn't started is waiting for.
+fn waiting_text(job: &Job, app: &App) -> Option<String> {
+    if job.state != JobState::Waiting {
+        return None;
+    }
+    Some(match &job.retry {
+        Some((at, _)) => {
+            let left = at.saturating_duration_since(Instant::now()).as_secs();
+            format!("retrying in {left} s ({} of {})", job.attempt, super::app::RETRIES)
+        }
+        None if !app.signed_in => "waiting for you to sign in".to_string(),
+        None if app.hiro != Status::Ready => "waiting for Hiro".to_string(),
+        None => "waiting".to_string(),
+    })
 }
 
 /// The sign that stands for a result, explained by `LEGEND`.
@@ -347,7 +405,7 @@ const LEGEND: &str = "✓ saved   ! partly saved   – not available   ✗ faile
 /// A check per format, always taking up the same space.
 fn checks(row: &Row) -> Vec<Span<'static>> {
     let mut spans: Vec<Span> = Vec::new();
-    let first = if row.state(Format::Video).is_some() { Format::Video } else { Format::Lossless };
+    let first = [Format::Video, Format::Aac].into_iter().find(|f| row.state(*f).is_some()).unwrap_or(Format::Lossless);
     for (format, width, gap) in [(first, 8, "  "), (Format::Atmos, 5, "")] {
         match row.state(format) {
             Some(state) => spans.extend([format!("{:<width$} ", format.label()).into(), mark(state)]),
@@ -372,10 +430,10 @@ fn download_row(row: &Row, app: &App, width: usize) -> Line<'static> {
             let text = if left > 0 { format!("retrying in {left} s {tries}") } else { format!("retrying {tries}") };
             (text, Color::Yellow)
         }
-        Some(_) => match app.wrapper {
+        Some(_) => match app.hiro {
             Status::Ready => ("waiting".to_string(), Color::DarkGray),
-            Status::Starting => ("waiting for the wrapper".to_string(), Color::DarkGray),
-            Status::Failed(_) => ("wrapper is not running, Ctrl+R".to_string(), Color::Red),
+            Status::Starting => ("waiting for Hiro".to_string(), Color::DarkGray),
+            Status::Failed(_) => ("Hiro can't be run, see Ctrl+L".to_string(), Color::Red),
         },
         None => finished_text(row),
     };
@@ -433,12 +491,13 @@ fn progress_bar(job: &Job, show_format: bool, width: usize) -> Line<'static> {
     let Some(song) = progress.current().or(progress.songs.last()) else { return Line::default() };
     let format = if show_format { format!("{:<9}", job.format.label()) } else { String::new() };
     let start = format!("  {format}{}/{} ", progress.songs.len(), progress.total);
-    let percent = if song.result.is_some() { 100 } else { song.percent.unwrap_or(0) };
+    // Hiro doesn't say how far a song is, so the bar is for the whole job.
+    let percent = (progress.finished() * 100).checked_div(progress.total).unwrap_or(0).min(100);
     let stats = stats(song, width.saturating_sub(start.width() + 6 + 24));
     let room = width.saturating_sub(start.width() + 6 + stats.width());
     let bar_width = room / 2;
     let name_width = room - bar_width;
-    let filled = bar_width * percent as usize / 100;
+    let filled = bar_width * percent / 100;
     let line = vec![
         start.dark_gray(),
         fit(&song.name, name_width.saturating_sub(1)).into(),
@@ -451,11 +510,11 @@ fn progress_bar(job: &Job, show_format: bool, width: usize) -> Line<'static> {
     Line::from(line)
 }
 
-/// Speed, size and quality, leaving out the last ones if they don't fit.
+/// Size and quality, leaving out the quality if it doesn't fit.
 fn stats(song: &Song, width: usize) -> String {
     let mut out = String::new();
     // Padded, so that the bar doesn't change length all the time.
-    for (text, least) in [(&song.speed, 8), (&song.size, 6), (&song.quality, 0)] {
+    for (text, least) in [(&song.size, 6), (&song.quality, 0)] {
         let next = if text.is_empty() { String::new() } else { format!(" {text:<least$}") };
         if out.width() + next.width() > width {
             break;
@@ -544,8 +603,7 @@ fn details_heading(job: &Job) -> Span<'static> {
 fn song_line(song: &Song, width: usize) -> Line<'static> {
     let (sign, text, color) = match &song.result {
         None => {
-            let percent = song.percent.unwrap_or(0);
-            let text = format!("{percent:>3}%{}", stats(song, (width / 2).saturating_sub(4)));
+            let text = format!("saving{}", stats(song, (width / 2).saturating_sub(4)));
             ("▶".fg(ACCENT), text, Color::Reset)
         }
         Some(SongResult::Done) => {
@@ -611,15 +669,26 @@ fn draw_songs(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
         format!(" {} ", shorten(&picker.album.name, title_room)).bold(),
         format!("{}/{} ", picker.ticked_count(), picker.songs.len()).fg(ACCENT),
     ];
-    match (app.atmos.get(&album_id), app.album_atmos(album_id)) {
+    if let Some(resolution) = app.album_resolution(album_id) {
+        title.push(format!("{resolution} ").cyan());
+    }
+    match (app.checks.get(&album_id), app.album_atmos(album_id)) {
         (_, Some((0, _))) => title.push("no Atmos ".dark_gray()),
         (_, Some((with, all))) if with == all => title.push("Atmos ".cyan()),
         (_, Some((with, all))) => title.push(format!("Atmos {with} of {all} ").cyan()),
-        (Some(AtmosCheck::Checking), _) => title.push("checking Atmos… ".dark_gray()),
+        (Some(FormatCheck::Checking), _) => title.push("checking formats… ".dark_gray()),
         _ => {}
     }
     let title = Line::from(title);
-    let keys = [" Space tick   a all or none   ←→ format   Enter download   Esc back ", " Space   a all   Enter   Esc "];
+    let keys: &[&str] = if picker.is_playlist() {
+        &[
+            " Space tick   a all or none   ←→ format   Enter download   Ctrl+W their albums   Esc back ",
+            " Space tick   a all   Enter download   Ctrl+W albums   Esc ",
+            " Space   a all   Enter   Ctrl+W   Esc ",
+        ]
+    } else {
+        &[" Space tick   a all or none   ←→ format   Enter download   Esc back ", " Space   a all   Enter   Esc "]
+    };
     let keys = keys.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
     let block = panel(title, ACCENT).title(format_tabs(app)).title_bottom(keys.dark_gray());
     let inner = window(frame, area, block);
@@ -629,8 +698,19 @@ fn draw_songs(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
         frame.render_widget(Paragraph::new("Loading songs...".yellow()).centered(), centered(inner, inner.width, 1));
         return;
     }
-    if !picker.problem.is_empty() {
-        let lines = wrap_words(&picker.problem, inner.width as usize);
+    let problem = match picker.finding {
+        Some((done, total)) if total >= 2 * BIG_BATCH => format!(
+            "Finding the albums of the ticked songs: {done} of {total}... Apple's search only takes a few \
+             songs a minute, so this takes a while and may pause when it says to slow down. Esc stops"
+        ),
+        Some((done, total)) => format!("Finding the albums of the ticked songs: {done} of {total}... Esc stops"),
+        None if picker.is_playlist() && picker.problem.is_empty() => {
+            "Enter gets the ticked songs in the playlist's folder. Ctrl+W gets their whole albums instead.".to_string()
+        }
+        None => picker.problem.clone(),
+    };
+    if !problem.is_empty() {
+        let lines = wrap_words(&problem, inner.width as usize);
         let height = (lines.len() as u16).min(inner.height);
         let note: Vec<Line> = lines.into_iter().map(|l| l.yellow().into()).collect();
         frame.render_widget(Paragraph::new(note), Rect { height, ..inner });
@@ -651,13 +731,27 @@ fn draw_songs(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
             let have = picker.have.get(i).copied().unwrap_or_default();
             let owned = if have.any() { format!("✓ {}", have.letters()) } else { String::new() };
             let owned_width = if width >= 40 { 6 } else { 0 };
-            let atmos_width = if width >= 50 { 7 } else { 0 };
-            let atmos = if app.song_atmos(album_id, &song.name) == Some(true) { "Atmos" } else { "" };
+            let quality_width = match width {
+                54.. => QUALITY_WIDTH,
+                50.. => 7,
+                _ => 0,
+            };
+            let quality = quality_text(
+                app.song_resolution(album_id, &song.name),
+                app.song_atmos(album_id, &song.name),
+                quality_width,
+            );
+            // Playlists say who each song is by.
+            let room = width.saturating_sub(17 + owned_width + quality_width);
+            let artist_width = if song.artist.is_empty() { 0 } else { room * 2 / 5 };
+            let name_width = room - artist_width;
+            let artist = if artist_width > 2 { format!("  {}", song.artist) } else { String::new() };
             let line = Line::from(vec![
                 if *ticked { "[✓] ".fg(ACCENT) } else { "[ ] ".dark_gray() },
                 format!("{:>3}  ", song.number).dark_gray(),
-                fit(&song.name, width.saturating_sub(17 + owned_width + atmos_width)).into(),
-                fit(atmos, atmos_width).cyan(),
+                fit(&song.name, name_width).into(),
+                fit(&artist, artist_width).dark_gray(),
+                fit(&quality, quality_width).cyan(),
                 fit(&owned, owned_width).green(),
                 format!("{:>8}", song.length).dark_gray(),
             ]);
@@ -704,8 +798,12 @@ fn draw_pasted(frame: &mut Frame, app: &App) {
 fn draw_settings(frame: &mut Frame, app: &App) {
     let Some(form) = &app.form else { return };
     let page = body(frame.area());
-    let area = centered(page, 84, 17);
-    let keys = [" ↑↓ move   Space change   Enter save   Esc cancel ", " Enter save   Esc cancel "];
+    let area = centered(page, 84, 27);
+    let keys = match (form.focus == SettingsForm::CHECK_FILES, app.file_check.running.is_some()) {
+        (true, false) => [" ↑↓ move   Enter start checking   Esc cancel ", " Enter start   Esc cancel "],
+        (true, true) => [" ↑↓ move   Enter stop checking   Esc cancel ", " Enter stop   Esc cancel "],
+        _ => [" ↑↓ move   Space ←→ change   Enter save   Esc cancel ", " Enter save   Esc cancel "],
+    };
     let keys = keys.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
     let block = panel(" Settings ".bold(), ACCENT).title_bottom(keys.dark_gray());
     let inner = window(frame, area, block);
@@ -723,18 +821,49 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         ]));
         lines.push(Line::default());
     }
+    let (status, color) = check_status(app);
+    lines.push(Line::from(vec![
+        pointer(form.focus == SettingsForm::CHECK_FILES),
+        "Check all songs for decoding errors".fg(ACCENT),
+        format!("  {}", shorten(&status, width.saturating_sub(39))).fg(color),
+    ]));
+    lines.push(Line::default());
     let tick = if form.confirm_paste { "[✓] " } else { "[ ] " };
     lines.push(Line::from(vec![
-        pointer(form.focus == form.folders.len()),
+        pointer(form.focus == SettingsForm::CONFIRM_PASTE),
         tick.fg(ACCENT),
         "Ask before downloading pasted links".into(),
     ]));
     lines.push(Line::from(vec![
-        pointer(form.focus == form.folders.len() + 1),
+        pointer(form.focus == SettingsForm::COVERS),
         "Covers  ".into(),
         format!("‹ {} ›", form.covers.label()).fg(ACCENT),
         "  Blocks work in every terminal".dark_gray(),
     ]));
+    let tick = if form.parallel { "[✓] " } else { "[ ] " };
+    lines.push(Line::from(vec![
+        pointer(form.focus == SettingsForm::PARALLEL),
+        tick.fg(ACCENT),
+        format!("Parallel downloads ({MAX_RUNNING} at once)").into(),
+        "  Off is slower, but Apple is less likely to limit you".dark_gray(),
+    ]));
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        pointer(form.focus == SettingsForm::CONVERT),
+        "Lossless downloads  ".into(),
+        format!("‹ {} ›", form.convert.label()).fg(ACCENT),
+    ]));
+    let reason = wrap_words(form.convert.reason(), width.saturating_sub(4));
+    lines.extend(reason.into_iter().map(|l| Line::from(vec!["    ".into(), l.dark_gray()])));
+    if form.convert.extension().is_some() {
+        lines.push(Line::from(vec!["    ".into(), "Converted with ffmpeg, which needs to be installed.".dark_gray()]));
+        let tick = if form.keep_original { "[✓] " } else { "[ ] " };
+        lines.push(Line::from(vec![
+            pointer(form.focus == SettingsForm::KEEP_ORIGINAL),
+            tick.fg(ACCENT),
+            "Keep the original .m4a files too".into(),
+        ]));
+    }
     lines.push(Line::default());
     let (note, color) = if form.error.is_empty() {
         let note = "New folders are used from the next download on. Music you already have is not moved. \
@@ -774,7 +903,9 @@ fn draw_import(frame: &mut Frame, app: &App) {
 }
 
 fn draw_discography(frame: &mut Frame, app: &App) {
-    let area = centered(body(frame.area()), SEARCH_WIDTH, 12);
+    let count = app.discography_items().len();
+    let is_big = count >= BIG_BATCH;
+    let area = centered(body(frame.area()), SEARCH_WIDTH, if is_big { 17 } else { 12 });
     let keys = [" ↑↓ move   Space change   ←→ format   Enter download   Esc cancel ", " Enter   Esc "];
     let keys = keys.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
     let artist = app.results.artist.as_deref().unwrap_or_default();
@@ -796,9 +927,136 @@ fn draw_discography(frame: &mut Frame, app: &App) {
         lines.push(Line::from(vec![pointer, tick.fg(ACCENT), shorten(label, inner.width as usize).into()]));
     }
     lines.push(Line::default());
-    let count = app.discography_items().len();
     let plural = if count == 1 { "" } else { "s" };
     lines.push(format!("  Adds {count} download{plural}").bold().into());
+    if is_big {
+        let mut warning = "That can take hours, and that many requests may get you rate limited by Apple. \
+                           The app then slows down by itself, and Ctrl+X cancels."
+            .to_string();
+        if app.settings.parallel {
+            warning.push_str(" Turning off parallel downloads (Ctrl+P) makes it less likely.");
+        }
+        lines.push(Line::default());
+        let room = (inner.width as usize).saturating_sub(2);
+        lines.extend(wrap_words(&warning, room).into_iter().map(|l| Line::from(vec!["  ".into(), l.yellow()])));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The columns after a result's name, fitted into `room`: label, value and width. The least
+/// important ones are left out when there's little room.
+fn result_columns(item: &Item, room: usize) -> Vec<(&'static str, String, usize)> {
+    const YEAR: usize = 6;
+    const COUNT: usize = 11;
+    const GENRE: usize = 16;
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    // Label, value, and its fixed width or 0 for a share of what's left.
+    let all: Vec<(&'static str, String, usize)> = match item.kind {
+        Kind::Song => vec![
+            ("Artist", item.artist.clone(), 0),
+            ("Album", item.album.clone(), 0),
+            ("Year", item.year.clone(), YEAR),
+            ("Genre", item.genre.clone(), GENRE),
+        ],
+        Kind::Album => vec![
+            ("Artist", item.artist.clone(), 0),
+            ("Year", item.year.clone(), YEAR),
+            ("Tracks", count(item.track_count, "track"), COUNT),
+            ("Genre", item.genre.clone(), GENRE),
+        ],
+        Kind::Artist => vec![("Genre", item.genre.clone(), 0)],
+        Kind::LibraryAlbum => vec![("Artist", item.artist.clone(), 0), ("Album or songs", count(item.track_count, "song"), 0)],
+        Kind::LibrarySong => vec![("Artist", item.artist.clone(), 0), ("Album or songs", item.album.clone(), 0)],
+    };
+    // Least important first.
+    let drops: &[(&str, usize)] = &[("Genre", 44), ("Album", 34), ("Tracks", 30), ("Year", 24)];
+    let keeps = |label: &str| drops.iter().all(|(drop, below)| label != *drop || room >= *below);
+    // An artist has nothing but its genre.
+    let mut columns: Vec<_> =
+        all.into_iter().filter(|(label, _, _)| item.kind == Kind::Artist || keeps(label)).collect();
+    let fixed: usize = columns.iter().map(|(_, _, width)| *width).sum();
+    let shares = columns.iter().filter(|(_, _, width)| *width == 0).count().max(1);
+    let share = room.saturating_sub(fixed) / shares;
+    for (_, _, width) in &mut columns {
+        if *width == 0 {
+            *width = share;
+        }
+    }
+    columns
+}
+
+/// Text in a column, with a gap before the next one.
+fn column(text: &str, width: usize) -> String {
+    fit(text, width.saturating_sub(2)) + &" ".repeat(width.min(2))
+}
+
+/// A resolution and Atmos tag in a column this wide, as in "24/96 Atmos". The resolution goes
+/// first when there's only room for one.
+fn quality_text(resolution: Option<&str>, atmos: Option<bool>, width: usize) -> String {
+    let resolution = resolution.map(crate::formats::short_resolution).unwrap_or_default();
+    let atmos = if atmos == Some(true) { "Atmos" } else { "" };
+    let both = [resolution.as_str(), atmos].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ");
+    if both.width() < width {
+        both
+    } else if !resolution.is_empty() && resolution.width() < width {
+        resolution
+    } else if atmos.width() < width {
+        atmos.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn draw_big_batch(frame: &mut Frame, app: &App) {
+    let area = centered(body(frame.area()), SEARCH_WIDTH, 12);
+    let keys = [" O one at a time   Enter keep parallel ", " O   Enter "];
+    let keys = keys.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
+    let block = panel(" A big batch ".bold(), Color::Yellow).title_bottom(keys.dark_gray());
+    let inner = window(frame, area, block);
+    let added = app.big_batch.unwrap_or(BIG_BATCH);
+    let paragraphs = [
+        format!(
+            "That added {added} downloads, which will take a while. With parallel downloads, {MAX_RUNNING} run \
+             at once, and that many requests make it more likely that Apple starts limiting you."
+        ),
+        "When that happens the app slows down to one at a time by itself, but turning parallel \
+         downloads off now is gentler. It's recommended for big batches, and can be changed in Settings (Ctrl+P)."
+            .to_string(),
+    ];
+    let mut lines = vec![Line::default()];
+    for (i, text) in paragraphs.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::default());
+        }
+        lines.extend(wrap_words(text, inner.width as usize).into_iter().map(Line::from));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_atmos_only(frame: &mut Frame, app: &App) {
+    let area = centered(body(frame.area()), SEARCH_WIDTH, 13);
+    let keys = [" L also get Lossless   Enter OK   N don't show again ", " L   Enter   N "];
+    let keys = keys.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
+    let block = panel(" Only getting Atmos ".bold(), Color::Yellow).title_bottom(keys.dark_gray());
+    let inner = window(frame, area, block);
+    let width = inner.width as usize;
+    let count = app.lossless_offer.len();
+    let what = if count == 1 { "This download".to_string() } else { format!("These {count} downloads") };
+    let paragraphs = [
+        format!("{what} will only be in Dolby Atmos. Atmos files need a player that understands them:"),
+        "• They play on Apple devices, Apple TV, and some TVs and AV receivers.".to_string(),
+        "• Most other music players, car stereos, Android phones and music servers play them silent, \
+         as stereo at best, or not at all."
+            .to_string(),
+        "Getting Lossless as well gives you a copy that plays everywhere.".to_string(),
+    ];
+    let mut lines = vec![Line::default()];
+    for (i, text) in paragraphs.iter().enumerate() {
+        if i == paragraphs.len() - 1 {
+            lines.push(Line::default());
+        }
+        lines.extend(wrap_words(text, width).into_iter().map(Line::from));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -828,7 +1086,9 @@ fn draw_results(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
         title
     };
     let marked = app.results.marked.len();
+    let many = if marked >= BIG_BATCH { " (that's a lot, it may take a while)" } else { "" };
     let marked_keys = [
+        format!(" {marked} marked{many}   Enter download them   Esc unmark all "),
         format!(" {marked} marked   Enter download them   ←→ format   Space mark   Esc unmark all "),
         format!(" {marked} marked   Enter download them   Esc unmark all "),
         format!(" {marked} marked   Enter   Esc "),
@@ -885,8 +1145,8 @@ fn draw_results(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
     let marks: Vec<(String, Color)> = app.results.items.iter().map(|item| owned_mark(app.owned(item))).collect();
     // Only take room for marks when there are any.
     let has_marks = marks.iter().any(|(mark, _)| !mark.is_empty());
-    // Room for Atmos tags once any album was checked.
-    let has_atmos = app.results.items.iter().any(|item| app.atmos.contains_key(&item.album_id));
+    // Room for resolutions and Atmos tags once any album was checked.
+    let has_quality = app.results.items.iter().any(|item| app.checks.contains_key(&item.album_id));
     for (i, (item, (owned, color))) in app.results.items.iter().zip(marks).enumerate() {
         let section = item.kind.section();
         if i == 0 || app.results.items[i - 1].kind.section() != section {
@@ -896,9 +1156,22 @@ fn draw_results(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
             rows.push(section.fg(ACCENT).bold().into());
         }
         let mark_width = if width >= 60 && has_marks { MARK_WIDTH } else { 0 };
-        let atmos_width = if width >= 50 && has_atmos { 7 } else { 0 };
-        let name_width = width.saturating_sub(6 + mark_width + atmos_width) / 2;
-        let detail_width = width.saturating_sub(6 + name_width + mark_width + atmos_width);
+        let quality_width = match width {
+            _ if !has_quality => 0,
+            54.. => QUALITY_WIDTH,
+            50.. => 7,
+            _ => 0,
+        };
+        let room = width.saturating_sub(6 + mark_width + quality_width);
+        let name_width = if item.kind == Kind::Artist { room / 2 } else { (room * 3 / 10).max(16.min(room)) };
+        let columns = result_columns(item, room.saturating_sub(name_width));
+        // Each part of the results says what its columns are.
+        if i == 0 || app.results.items[i - 1].kind.section() != section {
+            let mut header = vec![format!("    {}", fit(item.kind.title_label(), name_width)), "  ".to_string()];
+            header.push(" ".repeat(quality_width + mark_width));
+            header.extend(columns.iter().map(|(label, _, width)| column(label, *width)));
+            rows.push(header.concat().dark_gray().into());
+        }
         let is_selected = i == app.results.selected;
         let is_marked = app.results.marked.contains(&i);
         let marker = match (is_selected, is_marked) {
@@ -907,18 +1180,19 @@ fn draw_results(frame: &mut Frame, app: &App, cover: Option<&Protocol>) {
             (true, false) => " ▸  ".fg(ACCENT),
             (false, false) => "    ".into(),
         };
-        let atmos = match app.item_atmos(item) {
-            Some(true) => "Atmos".cyan(),
-            _ if is_selected && app.atmos.get(&item.album_id) == Some(&AtmosCheck::Checking) => "…".dark_gray(),
+        let quality = match quality_text(app.item_resolution(item), app.item_atmos(item), quality_width) {
+            text if !text.is_empty() => text.cyan(),
+            _ if app.checks.get(&item.album_id) == Some(&FormatCheck::Checking) => "…".dark_gray(),
             _ => "".into(),
         };
         let row = Line::from(vec![
             marker,
             fit(&item.name, name_width).into(),
             "  ".into(),
-            Span::styled(fit(&atmos.content, atmos_width), atmos.style),
-            fit(&owned, mark_width).fg(color),
-            fit(&item.detail, detail_width).dark_gray(),
+            Span::styled(fit(&quality.content, quality_width), quality.style),
+            fit(&owned, mark_width.saturating_sub(2)).fg(color),
+            fit(if app.is_damaged(item) { "!" } else { "" }, mark_width.min(2)).yellow().bold(),
+            columns.iter().map(|(_, value, width)| column(value, *width)).collect::<String>().dark_gray(),
         ]);
         rows.push(if is_selected {
             selected_row = rows.len();
@@ -1057,16 +1331,17 @@ fn draw_sign_in(frame: &mut Frame, app: &App) {
     let mut lines = vec![Line::default()];
     match &form.stage {
         Stage::Form => {
-            let hidden = "•".repeat(form.password.as_str().chars().count());
-            lines.push(field("Apple ID", &form.user, !form.on_password));
+            let hidden = |secret: &Secret| "•".repeat(secret.as_str().chars().count());
+            lines.push(field("Apple ID", &form.user, form.field == Field::User));
             lines.push(Line::default());
-            lines.push(field("Password", &hidden, form.on_password));
+            lines.push(field("Password", &hidden(&form.password), form.field == Field::Password));
             lines.push(Line::default());
             if form.error.is_empty() {
                 let note = if app.signed_in {
-                    "Your password goes straight to the wrapper and isn't saved."
+                    "Signing in again replaces the current sign-in. Your password goes straight to Hiro and isn't saved."
                 } else {
-                    "Needed for downloads only. Your password goes straight to the wrapper and isn't saved."
+                    "Needed for downloads only. Your password goes straight to Hiro and isn't saved. \
+                     Apple will send a code to your devices."
                 };
                 lines.extend(wrap_words(note, width).into_iter().map(|l| l.dark_gray().into()));
             } else {
@@ -1086,14 +1361,123 @@ fn draw_sign_in(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// How the check for damaged files is going, or what the last one found.
+fn check_status(app: &App) -> (String, Color) {
+    let check = &app.file_check;
+    let damaged = thousands(check.damaged.len());
+    if let Some(tool) = check.missing_tool {
+        return (format!("needs {tool}, which isn't installed"), Color::Yellow);
+    }
+    match check.running {
+        Some(_) if check.stopping => ("stopping…".to_string(), Color::Yellow),
+        Some((_, 0)) => ("looking for files…".to_string(), Color::Yellow),
+        Some((done, total)) => {
+            let text = format!("{} of {} checked, {damaged} damaged", thousands(done), thousands(total));
+            (text, Color::Yellow)
+        }
+        None if !check.error.is_empty() => (check.error.clone(), Color::Red),
+        None if check.checked == 0 => ("nothing checked yet".to_string(), Color::DarkGray),
+        None => {
+            let color = if check.damaged.is_empty() { Color::Green } else { Color::Yellow };
+            (format!("{} checked, {damaged} damaged", thousands(check.checked)), color)
+        }
+    }
+}
+
+fn draw_damaged(frame: &mut Frame, app: &App) {
+    let area = window_area(frame);
+    let check = &app.file_check;
+    let options: &[&str] = match (check.running.is_some(), check.damaged.is_empty()) {
+        (true, true) => &[" ↑↓ move   S stop   Esc close (it goes on) ", " S stop   Esc close "],
+        (true, false) => &[
+            " ↑↓ move   Enter download again   A all   S stop   Esc close (it goes on) ",
+            " Enter download again   A all   S stop   Esc ",
+            " S stop   Esc close ",
+        ],
+        (false, true) => {
+            &[" ↑↓ move   S check new and changed files   R check all again   Esc close ", " S check   R all again   Esc ", " Esc "]
+        }
+        (false, false) => &[
+            " ↑↓ move   Enter download again   A all   S check new and changed   R check all again   Esc ",
+            " Enter download again   A all   S check   R all again   Esc ",
+            " Enter again   A all   S check   Esc ",
+            " Esc ",
+        ],
+    };
+    let keys = options.iter().find(|keys| keys.width() + 2 <= area.width as usize).unwrap_or(&"");
+    let block = panel(" Damaged files ".bold(), ACCENT).title_bottom(keys.dark_gray());
+    let inner = window(frame, area, block);
+    let width = inner.width as usize;
+    let [top, list, about] =
+        Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(4)]).areas(inner);
+    let (status, color) = check_status(app);
+    frame.render_widget(Line::from(shorten(&status, width).fg(color)), Rect { height: top.height.min(1), ..top });
+
+    if check.damaged.is_empty() {
+        let text = match check.running {
+            Some(_) => "None found so far",
+            None if check.checked == 0 => "S looks for songs that are cut short or have decoding errors. The first time takes a \
+                                           while; after that, only new and changed files are checked. Nothing is changed.",
+            None => "No damaged files found",
+        };
+        let lines: Vec<Line> = wrap_words(text, width.min(70)).into_iter().map(|l| Line::from(l).centered()).collect();
+        let height = lines.len() as u16;
+        frame.render_widget(Paragraph::new(lines), centered(list, list.width, height));
+        return;
+    }
+    let problem_width = (width / 2).min(34);
+    let name_width = width.saturating_sub(problem_width + 4);
+    let room = list.height as usize;
+    let start = scroll(check.selected, check.damaged.len(), room);
+    let rows: Vec<Line> = check
+        .damaged
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(room)
+        .map(|(i, file)| {
+            let is_selected = i == check.selected;
+            let status = if app.is_redownloading(&file.path) {
+                fit("downloading again", problem_width).fg(ACCENT)
+            } else {
+                fit(&file.problem.text(), problem_width).yellow()
+            };
+            let row = Line::from(vec![
+                if is_selected { "▸ ".fg(ACCENT) } else { "  ".into() },
+                fit(&song_label(app, &file.path), name_width).into(),
+                "  ".into(),
+                status,
+            ]);
+            if is_selected { row.bg(SELECTED).bold() } else { row }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), list);
+    if let Some(file) = check.damaged.get(check.selected) {
+        let mut lines = vec![Line::default()];
+        lines.push(shorten(&file.problem.text(), width).yellow().into());
+        let path = wrap(&file.path.display().to_string(), width.max(1));
+        lines.extend(path.into_iter().map(|l| Line::from(l.dark_gray())));
+        frame.render_widget(Paragraph::new(lines), about);
+    }
+}
+
+/// "Artist - Title" of a file in the library, or the file's name when it isn't in there.
+fn song_label(app: &App, path: &Path) -> String {
+    let songs = &app.library.songs;
+    match songs.binary_search_by(|song| song.path.as_path().cmp(path)) {
+        Ok(at) => format!("{} - {}", songs[at].artist, songs[at].title),
+        Err(_) => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+    }
+}
+
 fn draw_logs(frame: &mut Frame, app: &App) {
     let area = window_area(frame);
     let block = panel(" Logs ".bold(), ACCENT).title_bottom(" Esc close ".dark_gray());
     let inner = window(frame, area, block);
     let sections = [
         ("Errors", &app.errors, Color::Red),
-        ("Downloader (app/amdl.log)", &app.output, Color::Reset),
-        ("Wrapper (app/wrapper.log)", &app.wrapper_log, Color::Reset),
+        ("Downloads (app/downloads.log)", &app.output, Color::Reset),
+        ("Signing in (app/hiro.log)", &app.hiro_log, Color::Reset),
     ];
     let areas: [Rect; 3] = Layout::vertical([Constraint::Fill(1); 3]).areas(inner);
     for ((title, log, color), area) in sections.into_iter().zip(areas) {
@@ -1135,12 +1519,12 @@ fn last_lines(log: &VecDeque<String>, width: usize, room: usize) -> Vec<String> 
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let (color, text) = match &app.wrapper {
-        _ if !app.signed_in && !app.sign_in.is_active() => (Color::Yellow, "not signed in"),
-        Status::Starting if app.sign_in.is_active() => (Color::Yellow, "signing in"),
-        Status::Starting => (Color::Yellow, app.wrapper_note.as_deref().unwrap_or("wrapper starting")),
-        Status::Ready => (Color::Green, "wrapper ready"),
-        Status::Failed(_) => (Color::Red, "wrapper stopped (Ctrl+R)"),
+    let (color, text) = match &app.hiro {
+        Status::Failed(_) => (Color::Red, "Hiro is not installed (Ctrl+R)"),
+        _ if app.sign_in.is_active() => (Color::Yellow, "signing in"),
+        _ if !app.signed_in => (Color::Yellow, "not signed in"),
+        Status::Starting => (Color::Yellow, "starting"),
+        Status::Ready => (Color::Green, "ready"),
     };
     let mut status = vec![" ● ".fg(color), text.to_string().into()];
     if app.error_count > 0 {
@@ -1251,8 +1635,9 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::tests::{ctrl, list_songs, new_app, press, searched, type_text};
+    use super::super::app::tests::{ctrl, list_songs, new_app, open_playlist, press, searched, type_text};
     use super::*;
+    use crate::check::{self, Problem};
     use crate::tui::app::Update;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1272,9 +1657,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn warnings_that_stand_out() {
+        let mut app = searched();
+        app.results.artist = Some("Someone".into());
+        app.results.items = (10..22).map(|n| super::super::app::tests::item(Kind::Album, "Album", n)).collect();
+        for item in &mut app.results.items {
+            item.track_count = 12;
+        }
+        ctrl(&mut app, 'a');
+        assert_shows(&screen(&app, 100, 30), &["Adds 12 downloads", "may get you rate", "Turning off parallel"]);
+        press(&mut app, KeyCode::Esc);
+    }
+
+    #[test]
+    fn results_in_columns() {
+        let mut app = searched();
+        let item = &mut app.results.items[0];
+        (item.artist, item.album, item.year, item.genre) = ("Some Artist".into(), "The Album".into(), "2024".into(), "Pop".into());
+        let item = &mut app.results.items[1];
+        (item.artist, item.year, item.genre) = ("Another".into(), "1999".into(), "Rock".into());
+        app.results.items[2].genre = "Jazz".into();
+        let text = screen(&app, 120, 30);
+        assert_shows(&text, &["Song", "Artist", "Album", "Year", "Genre", "Tracks"]);
+        let song = text.lines().find(|l| l.contains("Some Artist")).unwrap();
+        for value in ["The Album", "2024", "Pop"] {
+            assert!(song.contains(value), "{song}");
+        }
+        let album = text.lines().find(|l| l.contains("Another")).unwrap();
+        assert!(album.contains("1999") && album.contains("3 tracks") && album.contains("Rock"), "{album}");
+        assert_shows(&text, &["Jazz"]);
+
+        let narrow = screen(&app, 64, 30);
+        let song = narrow.lines().find(|l| l.contains("Some Artist")).unwrap();
+        assert!(!song.contains("Pop"), "the genre goes first: {song}");
+    }
+
+    #[test]
+    fn downloads_as_a_tree() {
+        let mut app = downloading();
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Down);
+        let text = screen(&app, 100, 30);
+        assert_shows(
+            &text,
+            &["├─ LOSSLESS  2 of 4 finished", "│  ├─ ✓ 01. One", "│  └─ · 1 more to go", "└─ ATMOS  waiting", "1 running · 1 waiting"],
+        );
+        app.jobs[3].retry = Some((Instant::now() + std::time::Duration::from_secs(20), "429".into()));
+        app.jobs[3].attempt = 1;
+        assert_shows(&screen(&app, 100, 30), &["└─ ATMOS  retrying in 19 s (1 of 2)"]);
+        let down = |app: &mut App| press(app, KeyCode::Down);
+        for _ in 0..6 {
+            down(&mut app);
+        }
+        assert_eq!(app.highlighted().map(|(url, _)| url), Some(app.jobs[3].url.clone()), "headings can be selected");
+    }
+
     fn downloading() -> App {
         let mut app = searched();
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Enter);
@@ -1294,8 +1735,6 @@ mod tests {
                     name: "03. Name".into(),
                     quality: "24-bit / 48000 Hz".into(),
                     size: "37 MB".into(),
-                    speed: "9.3 MB/s".into(),
-                    percent: Some(68),
                     result: None,
                 },
             ],
@@ -1323,10 +1762,17 @@ mod tests {
     #[test]
     fn front_page() {
         let text = screen(&new_app(), 90, 24);
-        assert_shows(&text, &["Search or paste a link", " Lossless ", "wrapper starting"]);
+        assert_shows(&text, &["Search or paste a link", " Lossless ", "starting"]);
         assert_shows(&text, &LOGO);
         let row = |part: &str| text.lines().position(|l| l.contains(part)).unwrap();
         assert!(row(LOGO[3]) < row("Search or paste"), "the logo is above the search box");
+    }
+
+    #[test]
+    fn version_in_the_corner() {
+        let app = new_app();
+        assert!(screen(&app, 100, 30).lines().last().unwrap().trim_start_matches('"').starts_with(VERSION));
+        assert!(!screen(&app, 60, 18).contains(VERSION));
     }
 
     #[test]
@@ -1345,7 +1791,7 @@ mod tests {
             &text,
             &["Downloads", "2 of 4 done", "Lossless ✓  Atmos –", "no Atmos version", "Lossless ▶  Atmos ·", "just now", LOGO[0]],
         );
-        assert_shows(&text, &["3/4 03. Name", "━━━", " 68%", "9.3 MB/s", "37 MB", "24-bit / 48000 Hz"]);
+        assert_shows(&text, &["3/4 03. Name", "━━━", " 50%", "37 MB", "24-bit / 48000 Hz"]);
         assert!(!text.contains("SONGS"));
     }
 
@@ -1381,8 +1827,8 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Down);
         let text = screen(&app, 100, 30);
-        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "3/4 03. Name", " 68%", "1 more to go", "Ctrl+X cancel"]);
-        assert_shows(&text, &["of 84 done · 41 in history", "album 1039"]);
+        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "3/4 03. Name", " 50%", "1 more to go", "Ctrl+X cancel"]);
+        assert_shows(&text, &["of 84 done · 1 running · 41 in history", "album 1039"]);
         for _ in 0..10 {
             press(&mut app, KeyCode::PageDown);
         }
@@ -1390,7 +1836,7 @@ mod tests {
         for (width, height) in [(200, 60), (80, 24), (40, 12), (30, 8)] {
             assert_shows(&screen(&app, width, height), &["Esc close"]);
         }
-        assert_shows(&screen(&app, 50, 14), &["Small: 60×18 is best"]);
+        assert_shows(&screen(&app, 50, 14), &["60×18"]);
         assert_shows(&screen(&app, 100, 17), &["Small window 100×17: some parts are hidden"]);
         assert!(!screen(&app, 100, 18).contains("Small window"));
         assert_shows(&screen(&app, 20, 8), &["Window too small", "(20×8)"]);
@@ -1421,7 +1867,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         ctrl(&mut app, 'd');
         let text = screen(&app, 100, 30);
-        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "30 MB", "▶ 03. Name", "68%", "1 more to go", "ATMOS  waiting"]);
+        assert_shows(&text, &["LOSSLESS  2 of 4 finished", "✓ 01. One", "30 MB", "▶ 03. Name", "saving", "1 more to go", "ATMOS  waiting"]);
         app.jobs[2].progress.songs = vec![Song { name: "Song".into(), ..Song::default() }; 99];
         app.jobs[2].progress.songs[98].name = "Current".into();
         assert_shows(&screen(&app, 80, 24), &["Current"]);
@@ -1460,8 +1906,6 @@ mod tests {
     #[test]
     fn warnings_in_the_footer() {
         let mut app = new_app();
-        app.wrapper_note = Some("wrapper is taking longer than usual (24s)".into());
-        assert_shows(&screen(&app, 100, 30), &["longer than usual (24s)", "Ctrl+C quit"]);
         app.signed_in = false;
         assert_shows(&screen(&app, 100, 30), &["not signed in"]);
         app.paste("https://music.apple.com/us/album/11");
@@ -1485,7 +1929,7 @@ mod tests {
         let mut app = downloading();
         press(&mut app, KeyCode::Esc);
         let text = screen(&app, 60, 15);
-        assert_shows(&text, &["Search or paste", "❯ name", "68%", "wrapper ready"]);
+        assert_shows(&text, &["Search or paste", "❯ name", "50%", "ready"]);
         type_text(&mut app, &"夜".repeat(80));
         ctrl(&mut app, 'd');
         ctrl(&mut app, 'p');
@@ -1520,15 +1964,58 @@ mod tests {
     }
 
     #[test]
+    fn new_windows() {
+        let mut app = new_app();
+        open_playlist(&mut app);
+        let text = screen(&app, 100, 30);
+        assert_shows(&text, &["Hits", "[✓]   2  Two", "B", "Ctrl+W their albums", "Ctrl+W gets their whole albums"]);
+        ctrl(&mut app, 'w');
+        assert_shows(&screen(&app, 100, 30), &["Finding the albums of the ticked songs: 0 of 3"]);
+        press(&mut app, KeyCode::Esc);
+
+        ctrl(&mut app, 'p');
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        let text = screen(&app, 100, 32);
+        assert_shows(&text, &["Lossless downloads  ‹ MP3 ›", "a fifth of the", "Keep the original .m4a", "ffmpeg"]);
+        press(&mut app, KeyCode::Right);
+        let text = screen(&app, 100, 32);
+        assert_shows(&text, &["‹ AAC ›", "Apple's own 256 kbps AAC"]);
+        assert!(!text.contains("Keep the original"), "nothing is converted");
+        press(&mut app, KeyCode::Esc);
+
+        ctrl(&mut app, 's');
+        press(&mut app, KeyCode::Up);
+        app.paste("secret-word");
+        let text = screen(&app, 100, 30);
+        assert_shows(&text, &["Password   ❯ ••••", "straight to Hiro"]);
+        assert!(!text.contains("secret"));
+        press(&mut app, KeyCode::Esc);
+
+        app.choice = crate::tui::app::Choice::Atmos;
+        app.paste("https://music.apple.com/us/album/x/11");
+        assert_shows(&screen(&app, 100, 30), &["Only getting Atmos", "This download will only be in Dolby Atmos", "L also get Lossless"]);
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "x");
+        assert_shows(&screen(&app, 100, 30), &["plays on few devices"]);
+    }
+
+    #[test]
     fn marks_atmos_and_bulk_windows() {
         let mut app = searched();
         press(&mut app, KeyCode::Char(' '));
-        let track = |name: &str, atmos| crate::formats::Track { name: name.into(), atmos };
-        app.update(Update::Atmos { album_id: 22, result: Ok(vec![track("One", true), track("Two", false)]) });
+        let track = |name: &str, atmos, resolution: &str| crate::formats::Track {
+            name: name.into(),
+            atmos,
+            resolution: Some(resolution.to_string()).filter(|r| !r.is_empty()),
+        };
+        let tracks = vec![track("One", true, "24-bit/48 kHz"), track("Two", false, "24-bit/192 kHz")];
+        app.update(Update::Formats { album_id: 22, result: Ok(tracks) });
         let text = screen(&app, 100, 30);
         assert_shows(&text, &["● Song", "▸  Album", "1 marked   Enter download them"]);
         let album_row = text.lines().find(|l| l.contains("▸  Album")).unwrap();
-        assert!(album_row.contains("Atmos"), "{album_row}");
+        assert!(album_row.contains("24/192 Atmos"), "the best of its songs: {album_row}");
         let song_row = text.lines().find(|l| l.contains("● Song")).unwrap();
         assert!(!song_row.contains("Atmos"), "not known for its album: {song_row}");
 
@@ -1538,7 +2025,7 @@ mod tests {
         let action = press(&mut app, KeyCode::Enter);
         list_songs(&mut app, action, &["One", "Two"]);
         let text = screen(&app, 100, 30);
-        assert_shows(&text, &["Atmos 1 of 2", "One", "Atmos"]);
+        assert_shows(&text, &["24-bit/192 kHz", "Atmos 1 of 2", "One", "24/48 Atmos", "24/192"]);
         press(&mut app, KeyCode::Esc);
 
         ctrl(&mut app, 'f');
@@ -1552,12 +2039,65 @@ mod tests {
     }
 
     #[test]
+    fn damaged_files() {
+        let mut app = new_app();
+        ctrl(&mut app, 'e');
+        assert_shows(&screen(&app, 100, 30), &["Damaged files", "nothing checked yet", "S looks for songs", "R check all again"]);
+        let song = crate::library::tests::song("One", "Album", 1, false);
+        let path = song.path.clone();
+        app.library = std::sync::Arc::new(crate::library::Library::new(vec![song]));
+        app.update(Update::FileCheck(check::Progress::Started { known: 1000, total: 6160 }));
+        let problem = Some(Problem::Errors { count: 4, at: Some(54.4), first: "invalid".into() });
+        app.update(Update::FileCheck(check::Progress::Checked { path: path.clone(), problem }));
+        let text = screen(&app, 100, 30);
+        assert_shows(&text, &["1,001 of 6,160 checked, 1 damaged", "▸ Artist - One", "4 errors, first at 0:54", "S stop"]);
+        assert_shows(&text, &[&path.display().to_string(), "Enter download again   A all"]);
+        for (width, height) in [(30, 8), (45, 12), (60, 18), (200, 60)] {
+            screen(&app, width, height);
+        }
+        press(&mut app, KeyCode::Esc);
+        assert_shows(&screen(&app, 100, 30), &["1 song ", " · 1 damaged"]);
+        ctrl(&mut app, 'p');
+        assert_shows(&screen(&app, 100, 30), &["Check all songs for decoding errors  1,001 of 6,160 checked"]);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_shows(&screen(&app, 100, 30), &["Enter stop checking"]);
+        app.update(Update::FileCheckEnded(Ok(())));
+        app.file_check.missing_tool = Some("ffmpeg");
+        assert_shows(&screen(&app, 100, 30), &["needs ffmpeg, which isn't installed"]);
+        press(&mut app, KeyCode::Esc);
+
+        type_text(&mut app, "one");
+        let action = press(&mut app, KeyCode::Enter);
+        let Some(crate::tui::app::Action::Search { request, .. }) = action else { panic!() };
+        app.update(Update::Results { request, artist: None, items: Vec::new(), errors: Vec::new() });
+        let text = screen(&app, 140, 30);
+        assert!(text.lines().any(|l| l.contains("✓ L") && l.contains(" ! ")), "marked, and still in the library");
+
+        app.file_check.missing_tool = None;
+        ctrl(&mut app, 'e');
+        app.jobs.push(crate::download::Job {
+            id: 0,
+            title: "Album".into(),
+            url: "https://music.apple.com/us/album/11".into(),
+            picked: vec!["12".into()],
+            format: crate::download::Format::Lossless,
+            state: JobState::Waiting,
+            progress: Default::default(),
+            attempt: 0,
+            retry: None,
+            replacing: vec![path.clone()],
+        });
+        assert_shows(&screen(&app, 100, 30), &["▸ Artist - One", "downloading again", "R all again"]);
+    }
+
+    #[test]
     fn logs() {
         let mut app = downloading();
-        app.set_wrapper(Status::Failed(format!("Wrapper stopped {}the end", "x".repeat(90))));
+        app.set_hiro(Status::Failed(format!("Hiro isn't installed {}the end", "x".repeat(90))));
         app.open(Window::Logs);
         let text = screen(&app, 80, 20);
-        assert_shows(&text, &["the end", "1 error", "wrapper stopped"]);
+        assert_shows(&text, &["the end", "1 error", "Hiro is not installed"]);
     }
 
     #[test]

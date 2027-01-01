@@ -23,6 +23,16 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// What its name is called in a column heading.
+    pub fn title_label(self) -> &'static str {
+        match self {
+            Kind::Song => "Song",
+            Kind::Album => "Album",
+            Kind::Artist => "Artist",
+            Kind::LibraryAlbum | Kind::LibrarySong => "Title",
+        }
+    }
+
     /// The heading of the part of the results that this is listed in.
     pub fn section(self) -> &'static str {
         match self {
@@ -54,15 +64,24 @@ pub struct Item {
     pub file: String,
     /// A clean version of something explicit.
     pub clean: bool,
+    /// The album a song is on.
+    pub album: String,
+    pub year: String,
+    pub genre: String,
 }
 
-/// A song on an album.
-#[derive(Debug, Clone, PartialEq)]
+/// A song on an album or in a playlist.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Track {
+    /// Apple's id, or for a playlist its place in it.
     pub id: String,
     pub number: u32,
+    /// Only known for songs on an album.
+    pub disc: u32,
     pub name: String,
     pub length: String,
+    /// Only known for songs in a playlist.
+    pub artist: String,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +98,8 @@ struct Entry {
     artist_link_url: String,
     primary_genre_name: String,
     collection_name: String,
+    /// Set when the album's artist isn't the song's, as on "Various Artists" compilations.
+    collection_artist_name: String,
     collection_id: u64,
     collection_view_url: String,
     collection_explicitness: String,
@@ -98,6 +119,8 @@ struct Entry {
 impl Entry {
     fn into_item(self) -> Option<Item> {
         let artwork = self.artwork_url100.replace("100x100bb", "300x300bb");
+        let year = self.release_date.get(..4).unwrap_or_default().to_string();
+        let genre = self.primary_genre_name.clone();
         let mark = |name: String, rating: &str| {
             if rating == "explicit" { format!("{name} [E]") } else { name }
         };
@@ -112,16 +135,20 @@ impl Entry {
                 title: self.track_name,
                 artist: self.artist_name,
                 album_id: self.collection_id,
+                album: self.collection_name,
+                year,
+                genre,
                 ..Item::default()
             },
             "collection" => {
-                let year = self.release_date.get(..4).unwrap_or("?");
                 let plural = if self.track_count == 1 { "" } else { "s" };
                 Item {
                     kind: Kind::Album,
                     detail: format!(
-                        "{} · {year} · {} track{plural}",
-                        self.artist_name, self.track_count
+                        "{} · {} · {} track{plural}",
+                        self.artist_name,
+                        if year.is_empty() { "?" } else { &year },
+                        self.track_count
                     ),
                     name: mark(self.collection_name.clone(), &self.collection_explicitness),
                     url: self.collection_view_url,
@@ -132,6 +159,8 @@ impl Entry {
                     artist: self.artist_name,
                     album_id: self.collection_id,
                     clean: self.collection_explicitness == "cleaned",
+                    year,
+                    genre,
                     ..Item::default()
                 }
             }
@@ -139,6 +168,7 @@ impl Entry {
                 kind: Kind::Artist,
                 name: self.artist_name,
                 detail: self.primary_genre_name,
+                genre,
                 url: self.artist_link_url,
                 id: self.artist_id,
                 ..Item::default() // Apple lists no artwork for artists
@@ -242,11 +272,56 @@ fn sort_songs(mut entries: Vec<Entry>) -> Vec<Track> {
         Track {
             id: e.track_id.to_string(),
             number: e.track_number,
+            disc: e.disc_number,
             name: e.track_name,
             length: format!("{}:{:02}", seconds / 60, seconds % 60),
+            artist: String::new(),
         }
     });
     songs.collect()
+}
+
+/// The album a song is on, found by its name and artist, as with songs from a playlist.
+pub fn song_album(name: &str, artist: &str, storefront: &str) -> Result<Option<Item>, String> {
+    let term = format!("{name} {artist}");
+    let query = [("term", term.as_str()), ("country", storefront), ("media", "music"), ("entity", "song"), ("limit", "10")];
+    Ok(pick_album(get("search", &query)?, name, artist))
+}
+
+/// The album of the song with this name, preferring the same artist and leaving out
+/// collections of other people's songs.
+fn pick_album(entries: Vec<Entry>, name: &str, artist: &str) -> Option<Item> {
+    let plain = crate::library::plain;
+    let name = plain(name);
+    // "A & B" is also found as A's song, or B's.
+    let artists: Vec<String> =
+        std::iter::once(artist).chain(artist.split(['&', ','])).map(plain).filter(|a| !a.is_empty()).collect();
+    // The album must be the artist's own, not a compilation that has the song too.
+    let is_theirs = |e: &Entry| {
+        let album_artist = plain(&e.collection_artist_name);
+        album_artist.is_empty() || artists.contains(&album_artist)
+    };
+    let songs: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| e.wrapper_type == "track" && plain(&e.track_name) == name && is_theirs(e))
+        .collect();
+    let at = artists.iter().find_map(|artist| songs.iter().position(|e| plain(&e.artist_name) == *artist))?;
+    let found = songs.into_iter().nth(at)?;
+    let url = found.collection_view_url.split('?').next().unwrap_or_default().to_string();
+    let album = Entry {
+        wrapper_type: "collection".to_string(),
+        collection_view_url: url,
+        artist_name: found.artist_name,
+        artist_id: found.artist_id,
+        collection_name: found.collection_name,
+        collection_id: found.collection_id,
+        collection_explicitness: found.collection_explicitness,
+        track_count: found.track_count,
+        release_date: found.release_date,
+        artwork_url100: found.artwork_url100,
+        ..Entry::default()
+    };
+    album.into_item()
 }
 
 /// Download a cover. Only from Apple's image servers, and only if it's a sensible size.
@@ -332,6 +407,23 @@ mod tests {
         for item in &items {
             assert!(crate::link::parse(&item.url, "us").is_ok(), "{}", item.url);
         }
+    }
+
+    #[test]
+    fn albums_of_playlist_songs() {
+        let found = |name, artist| {
+            let json = r#"{"results":[
+                {"wrapperType":"track","trackName":"Hit","artistName":"Other","collectionName":"Covers","collectionId":5,"collectionViewUrl":"https://music.apple.com/us/album/covers/5?i=50&uo=4"},
+                {"wrapperType":"track","trackName":"Hit","artistName":"A","collectionArtistName":"Various Artists","collectionName":"Now 100","collectionId":4,"collectionViewUrl":"https://music.apple.com/us/album/now/4?i=40"},
+                {"wrapperType":"track","trackName":"Hit (Live)","artistName":"A","collectionName":"Live","collectionId":6,"collectionViewUrl":"https://music.apple.com/us/album/live/6?i=60"},
+                {"wrapperType":"track","trackName":"Hit","artistName":"A","collectionName":"Album","collectionId":7,"trackCount":9,"collectionViewUrl":"https://music.apple.com/us/album/album/7?i=70&uo=4"}]}"#;
+            pick_album(entries(json), name, artist).map(|item| (item.kind, item.title, item.album_id, item.url))
+        };
+        let album = (Kind::Album, "Album".to_string(), 7, "https://music.apple.com/us/album/album/7".to_string());
+        assert_eq!(found("hit", "A"), Some(album.clone()));
+        assert_eq!(found("Hit", "A & B"), Some(album), "one of several artists");
+        assert_eq!(found("Miss", "A"), None);
+        assert_eq!(found("Hit", "Nobody"), None);
     }
 
     #[test]

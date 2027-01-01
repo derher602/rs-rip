@@ -5,19 +5,19 @@ use clap::Parser;
 
 use crate::{import, link};
 
-/// Search Apple Music or fetch a link. Run with no arguments for the full screen app.
+/// Download from Apple Music with Hiro. Run with no arguments for the full screen app.
 #[derive(Parser, Debug)]
 #[command(name = "rs-rip", version, about)]
 pub struct Args {
-    /// Search for an artist
+    /// Open the app with a search for an artist
     #[arg(short, long, value_name = "NAME", conflicts_with_all = ["album", "song", "links"])]
     artist: Option<String>,
 
-    /// Search for an album
+    /// Open the app with a search for an album
     #[arg(short = 'l', long, value_name = "NAME", conflicts_with_all = ["song", "links"])]
     album: Option<String>,
 
-    /// Search for a song
+    /// Open the app with a search for a song
     #[arg(short, long, value_name = "NAME", conflicts_with = "links")]
     song: Option<String>,
 
@@ -28,21 +28,84 @@ pub struct Args {
     #[arg(short, long, value_name = "FILE", conflicts_with_all = ["artist", "album", "song"])]
     file: Option<PathBuf>,
 
-    /// Get Dolby Atmos (song and album searches ask for the quality instead)
-    #[arg(long, conflicts_with = "aac")]
-    atmos: bool,
+    /// Get Dolby Atmos
+    #[arg(long, conflicts_with_all = ["aac", "artist", "album", "song"])]
+    pub atmos: bool,
 
-    /// Get AAC (song and album searches ask for the quality instead)
-    #[arg(long)]
-    aac: bool,
+    /// Get AAC
+    #[arg(long, conflicts_with_all = ["artist", "album", "song"])]
+    pub aac: bool,
 
-    /// For artists, get everything instead of choosing from a list
-    #[arg(long)]
+    /// For artist links, get everything they have (choose albums in the app otherwise)
+    #[arg(long, conflicts_with_all = ["artist", "album", "song"])]
     all_albums: bool,
 
-    /// Any other amdl options, after "--"
-    #[arg(last = true, value_name = "AMDL_OPTIONS")]
-    extra: Vec<OsString>,
+    #[command(flatten)]
+    pub local: LocalArgs,
+
+    /// Any other options for `hiro run`, after "--"
+    #[arg(last = true, value_name = "HIRO_OPTIONS")]
+    pub extra: Vec<OsString>,
+}
+
+/// For music that is already on this computer.
+#[derive(clap::Args, Debug)]
+#[command(next_help_heading = "Your own music files")]
+pub struct LocalArgs {
+    /// List the playlists in a library file exported from Apple's Music app or iTunes
+    #[arg(long, value_name = "XML_FILE", conflicts_with_all = REQUESTS)]
+    pub apple_library: Option<PathBuf>,
+
+    /// With --apple-library, only this playlist, with its songs
+    #[arg(long, value_name = "NAME", requires = "apple_library")]
+    pub playlist: Option<String>,
+
+    /// With --apple-library, write .m3u8 playlists of the songs you have, for Navidrome
+    #[arg(long, requires = "apple_library")]
+    pub write_playlists: bool,
+
+    /// Write a .m3u8 playlist of the music files in a folder
+    #[arg(long, value_name = "FOLDER", conflicts_with_all = REQUESTS, conflicts_with = "apple_library")]
+    pub folder_playlist: Option<PathBuf>,
+
+    /// Where to write playlists, instead of "Playlists" in the lossless folder
+    #[arg(long, value_name = "FOLDER")]
+    pub playlist_dir: Option<PathBuf>,
+
+    /// Find damaged or cut short files, in your music folders or this folder or file
+    #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with_all = REQUESTS,
+        conflicts_with_all = ["apple_library", "folder_playlist"])]
+    pub check_files: Option<Option<PathBuf>>,
+
+    /// With --check-files, also check files that were checked before and didn't change
+    #[arg(long, requires = "check_files")]
+    pub recheck: bool,
+
+    /// Save a list of the files that --check-files found damaged, as a table if FILE ends in .csv
+    #[arg(long, value_name = "FILE", conflicts_with_all = REQUESTS,
+        conflicts_with_all = ["apple_library", "folder_playlist", "check_files", "playlist_dir", "skip_damaged"])]
+    pub export_damaged: Option<PathBuf>,
+
+    /// Download the files that --check-files found damaged again, in your music folders or this folder or file
+    #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with_all = REQUESTS,
+        conflicts_with_all = ["apple_library", "folder_playlist", "check_files", "export_damaged", "playlist_dir", "skip_damaged"])]
+    pub redownload_damaged: Option<Option<PathBuf>>,
+
+    /// Leave files that --check-files found damaged out of the playlists
+    #[arg(long, conflicts_with_all = REQUESTS, conflicts_with = "check_files")]
+    pub skip_damaged: bool,
+}
+
+const REQUESTS: [&str; 8] = ["artist", "album", "song", "links", "file", "atmos", "aac", "all_albums"];
+
+impl LocalArgs {
+    pub fn has_request(&self) -> bool {
+        self.apple_library.is_some()
+            || self.folder_playlist.is_some()
+            || self.check_files.is_some()
+            || self.export_damaged.is_some()
+            || self.redownload_damaged.is_some()
+    }
 }
 
 impl Args {
@@ -57,35 +120,16 @@ impl Args {
 
     /// Whether options were given that only make sense with a search or link.
     pub fn has_options(&self) -> bool {
-        self.atmos || self.aac || self.all_albums || !self.extra.is_empty()
+        self.atmos || self.aac || self.all_albums || self.local.playlist_dir.is_some() || self.local.skip_damaged || !self.extra.is_empty()
     }
 
-    /// The argument list for each amdl run that is needed.
-    pub fn amdl_runs(&self, default_storefront: &str) -> Result<Vec<Vec<OsString>>, String> {
-        let mut options: Vec<OsString> = Vec::new();
-        for (enabled, flag) in [
-            (self.atmos, "--atmos"),
-            (self.aac, "--aac"),
-            (self.all_albums, "--all-album"),
-        ] {
-            if enabled {
-                options.push(flag.into());
-            }
-        }
-        options.extend(self.extra.iter().cloned());
+    /// What to search for in the app, if a search was given.
+    pub fn search(&self) -> Option<String> {
+        self.artist.clone().or_else(|| self.album.clone()).or_else(|| self.song.clone())
+    }
 
-        // "--" keeps a search such as "-Some Name-" from being read as an option.
-        for (kind, query) in [
-            ("artist", &self.artist),
-            ("album", &self.album),
-            ("song", &self.song),
-        ] {
-            if let Some(query) = query {
-                options.extend(["--search", kind, "--", query.as_str()].map(OsString::from));
-                return Ok(vec![options]);
-            }
-        }
-
+    /// The links to download, from the command line and the file.
+    pub fn links(&self, default_storefront: &str) -> Result<Vec<link::Link>, String> {
         let mut links = self
             .links
             .iter()
@@ -101,24 +145,13 @@ impl Args {
             }
             links.extend(listed);
         }
-
-        // amdl only handles an artist link when it is alone, so each gets its own run.
-        let (artists, others): (Vec<_>, Vec<_>) = links.into_iter().partition(|l| l.kind == "artist");
-        let mut groups: Vec<Vec<link::Link>> = Vec::new();
-        if !others.is_empty() {
-            groups.push(others);
+        if !self.all_albums && let Some(artist) = links.iter().find(|l| l.kind == "artist") {
+            return Err(format!(
+                "{} is an artist. Add --all-albums to get everything they have, or choose albums in the app",
+                artist.url
+            ));
         }
-        groups.extend(artists.into_iter().map(|l| vec![l]));
-
-        Ok(groups
-            .into_iter()
-            .map(|group| {
-                let mut run = options.clone();
-                run.push("--".into());
-                run.extend(group.into_iter().map(|l| OsString::from(l.url)));
-                run
-            })
-            .collect())
+        Ok(links)
     }
 }
 
@@ -134,42 +167,38 @@ mod tests {
         Args::try_parse_from([&["app"], args].concat())
     }
 
-    fn runs(args: &[&str]) -> Vec<Vec<OsString>> {
-        parse(args).unwrap().amdl_runs("us").unwrap()
+    fn links(args: &[&str]) -> Result<Vec<String>, String> {
+        Ok(parse(args).unwrap().links("us")?.into_iter().map(|l| l.url).collect())
     }
 
     #[test]
     fn searches() {
-        for (flag, kind) in [("-a", "artist"), ("-l", "album"), ("-s", "song")] {
-            assert_eq!(runs(&[flag, "Some Name"]), [["--search", kind, "--", "Some Name"]]);
+        for flag in ["-a", "-l", "-s"] {
+            let args = parse(&[flag, "Some Name"]).unwrap();
+            assert_eq!(args.search().as_deref(), Some("Some Name"));
+            assert!(args.has_request());
         }
+        assert!(parse(&["-s", "x", "--atmos"]).is_err(), "the app asks for the format");
     }
 
     #[test]
     fn options_work_in_any_position() {
-        let expected = [["--atmos", "--", ALBUM]];
-        assert_eq!(runs(&["--atmos", ALBUM]), expected);
-        assert_eq!(runs(&[ALBUM, "--atmos"]), expected);
+        assert!(parse(&["--atmos", ALBUM]).unwrap().atmos);
+        assert!(parse(&[ALBUM, "--atmos"]).unwrap().atmos);
+        assert_eq!(links(&[ALBUM, "--atmos"]).unwrap(), [ALBUM]);
     }
 
     #[test]
-    fn extra_options_come_before_links() {
-        assert_eq!(
-            runs(&[ALBUM, "--", "--alac-max", "96000"]),
-            [["--alac-max", "96000", "--", ALBUM]]
-        );
+    fn extra_options_are_kept_apart() {
+        let args = parse(&[ALBUM, "--", "--artwork-size", "3000"]).unwrap();
+        assert_eq!(args.extra, ["--artwork-size", "3000"]);
+        assert_eq!(links(&[ALBUM, "--", "--artwork-size", "3000"]).unwrap(), [ALBUM]);
     }
 
     #[test]
-    fn each_artist_gets_its_own_run() {
-        assert_eq!(
-            runs(&[ARTIST, ALBUM, ARTIST_2, "--all-albums"]),
-            [
-                ["--all-album", "--", ALBUM],
-                ["--all-album", "--", ARTIST],
-                ["--all-album", "--", ARTIST_2],
-            ]
-        );
+    fn artists_need_all_albums() {
+        assert!(links(&[ARTIST, ALBUM]).unwrap_err().contains("--all-albums"));
+        assert_eq!(links(&[ARTIST, ALBUM, ARTIST_2, "--all-albums"]).unwrap(), [ARTIST, ALBUM, ARTIST_2]);
     }
 
     #[test]
@@ -177,21 +206,43 @@ mod tests {
         assert!(parse(&["-a", "x", "-s", "y"]).is_err());
         assert!(parse(&["-s", "x", ALBUM]).is_err());
         assert!(parse(&["--atmos", "--aac", ALBUM]).is_err());
-        assert!(parse(&[ALBUM, "nonsense"]).unwrap().amdl_runs("us").is_err());
+        assert!(links(&[ALBUM, "nonsense"]).is_err());
+    }
+
+    #[test]
+    fn local_commands() {
+        assert_eq!(parse(&["--check-files"]).unwrap().local.check_files, Some(None));
+        assert_eq!(parse(&["--check-files", "x"]).unwrap().local.check_files, Some(Some("x".into())));
+        assert!(parse(&["--apple-library", "x", "--playlist", "y", "--write-playlists"]).unwrap().local.has_request());
+        assert!(parse(&["--write-playlists"]).is_err());
+        assert!(parse(&["--apple-library", "x", ALBUM]).is_err());
+        assert!(parse(&["--apple-library", "x", "--check-files"]).is_err());
+        assert!(!parse(&[ALBUM]).unwrap().local.has_request());
+        assert!(parse(&["--check-files", "--recheck"]).unwrap().local.recheck);
+        assert!(parse(&["--recheck"]).is_err());
+        assert!(parse(&["--folder-playlist", "x", "--skip-damaged"]).unwrap().local.skip_damaged);
+        assert!(parse(&["--skip-damaged"]).unwrap().has_options());
+        assert!(parse(&["--export-damaged", "x.csv"]).unwrap().local.has_request());
+        assert!(parse(&["--export-damaged"]).is_err());
+        assert!(parse(&["--export-damaged", "x", "--check-files"]).is_err());
+        assert_eq!(parse(&["--redownload-damaged"]).unwrap().local.redownload_damaged, Some(None));
+        assert_eq!(parse(&["--redownload-damaged", "x"]).unwrap().local.redownload_damaged, Some(Some("x".into())));
+        assert!(parse(&["--redownload-damaged"]).unwrap().local.has_request());
+        assert!(parse(&["--redownload-damaged", "--check-files"]).is_err());
+        assert!(parse(&["--redownload-damaged", "--atmos"]).is_err());
+        assert!(parse(&[ALBUM, "--redownload-damaged"]).is_err());
     }
 
     #[test]
     fn links_from_a_file() {
         let path = std::env::temp_dir().join(format!("rs-rip-list-{}.txt", std::process::id()));
         std::fs::write(&path, "# list\nhttps://music.apple.com/us/album/1000001\nhttps://music.apple.com/us/artist/2000002\n").unwrap();
-        let args = parse(&["--atmos", "--file", path.to_str().unwrap(), ALBUM]).unwrap();
+        let args = parse(&["--atmos", "--all-albums", "--file", path.to_str().unwrap(), ALBUM]).unwrap();
         assert!(args.has_request());
-        let runs = args.amdl_runs("us").unwrap();
-        assert_eq!(runs.len(), 2, "the artist gets its own run");
-        assert_eq!(runs[0].len(), 4, "--atmos -- and two albums: {:?}", runs[0]);
+        assert_eq!(args.links("us").unwrap().len(), 3);
         assert!(parse(&["--file", "x", "--album", "y"]).is_err());
         std::fs::write(&path, "# nothing\n").unwrap();
-        assert!(parse(&["--file", path.to_str().unwrap()]).unwrap().amdl_runs("us").is_err());
+        assert!(links(&["--file", path.to_str().unwrap()]).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

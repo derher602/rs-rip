@@ -28,7 +28,7 @@ pub fn explain(format: Format, state: &JobState, failures: &[Failure]) -> String
 fn unavailable(format: Format) -> &'static str {
     match format {
         Format::Atmos => "Apple has no Atmos version. Nothing went wrong. Try Lossless.",
-        Format::Lossless | Format::Video => "Apple doesn't offer this in your region.",
+        Format::Lossless | Format::Aac | Format::Video => "Apple doesn't offer this in your region.",
     }
 }
 
@@ -37,25 +37,27 @@ fn is_unavailable(reason: &str) -> bool {
 }
 
 fn problem(reason: &str) -> String {
-    let has = |words: &[&str]| words.iter().any(|word| reason.contains(word));
+    let has = |words: &[&str]| words.iter().any(|word| crate::hiro::mentions(reason, word));
     let advice = if has(&["429", "Too Many Requests", "503", "Service Unavailable"]) {
         "Apple is limiting requests. Wait a few minutes and try again."
     } else if has(&["no space left"]) {
         "The disk is full."
     } else if has(&["permission denied", "read-only file system"]) {
         "The music folder can't be written to. Check it in Settings (Ctrl+P)."
-    } else if has(&["Failed to start amdl"]) {
-        "The downloader is missing or can't be run. Check that app/amdl exists."
-    } else if has(&["404", "nothing was found"]) {
+    } else if has(&["Hiro can't be run", "install.sh"]) {
+        "Hiro is missing or can't be run. Run install.sh again."
+    } else if has(&["not signed in", "store.json", "device.json", "session is missing", "hiro login"]) {
+        "Hiro isn't signed in. Sign in with Ctrl+S."
+    } else if has(&["not converted"]) {
+        "The song was saved, but converting it failed. ffmpeg may be missing, or the disk full."
+    } else if has(&["404", "nothing was found", "not found in catalog"]) {
         "Apple doesn't have this in your region, or the link is out of date."
-    } else if has(&["connection refused", "connection reset", "EOF"]) {
-        "The wrapper stopped answering. Restart it with Ctrl+R and try again."
-    } else if has(&["no such host", "timeout", "deadline exceeded", "network is unreachable"]) {
+    } else if has(&["no such host", "timeout", "timed out", "connection reset", "connection refused", "network is unreachable"]) {
         "The connection failed. Check your internet and try again."
-    } else if has(&["key retrieval failed", "license acquisition failed", "missing music/dev token"]) {
+    } else if has(&["key retrieval failed", "license", "ckc", "subscription", "401", "403"]) {
         "Apple didn't give access to this song. Check that your subscription is active, or sign in again (Ctrl+S)."
-    } else if has(&["Defragment failed", "Failed to fix ALAC", "Failed to write tags"]) {
-        "The song arrived but couldn't be processed, so it was removed. Try again."
+    } else if has(&["verify", "ALAC repair", "mp4", "MP4"]) {
+        "The song arrived but couldn't be processed, so it wasn't saved. Try again."
     } else if has(&["stopped early", "stopped before"]) {
         "The downloader stopped unexpectedly. The logs (Ctrl+L) may say why."
     } else {
@@ -72,12 +74,14 @@ mod tests {
     fn explanations() {
         let failed = |reason: &str| explain(Format::Lossless, &JobState::Failed(reason.into()), &[]);
         for (reason, expected) in [
-            ("0/1 tracks: Failed to run v4: 429 Too Many Requests", "limiting"),
-            ("Failed to run v4: dial tcp 127.0.0.1:12340: connect: connection refused", "wrapper"),
-            ("Failed to run v4: lite-server /key returned code=500 msg=key retrieval failed", "subscription"),
-            ("Failed to run v4: open x: permission denied", "Ctrl+P"),
-            ("Failed to rip album: 404 Not Found", "region"),
-            ("amdl stopped early (signal: 9)", "unexpectedly"),
+            ("0/1 tracks: HTTP 429 Too Many Requests", "limiting"),
+            ("Store state directory is missing device.json: app/hiro-state/device.json", "Ctrl+S"),
+            ("0/1 tracks: key retrieval failed", "subscription"),
+            ("[Errno 13] permission denied: '/m/A'", "Ctrl+P"),
+            ("catalog HTTP 404", "region"),
+            ("read timed out", "internet"),
+            ("0/1 tracks: connection reset (song 1440340312)", "internet"),
+            ("Hiro stopped early (signal: 9)", "unexpectedly"),
             ("Failed oddly", "Failed oddly. The logs"),
         ] {
             assert!(failed(reason).contains(expected), "{reason}");

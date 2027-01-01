@@ -1,17 +1,18 @@
-//! Signs in to Apple through the wrapper's login mode.
+//! Signs in to Apple Music with Hiro: `hiro device new` the first time, then `hiro login`.
 //!
 //! The password only travels through a named pipe. It is never written to disk, put on a
 //! command line or logged.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
@@ -22,17 +23,19 @@ use nix::unistd::{Pid, mkfifo};
 use zeroize::Zeroizing;
 
 use crate::config::Paths;
-use crate::download::for_each_line;
-use crate::wrapper::Wrapper;
+use crate::download::strip_controls;
+use crate::hiro;
 
-/// How long the wrapper waits for a two-factor code.
-pub const CODE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a two-factor code is waited for.
+pub const CODE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const CODE_LENGTH: usize = 6;
-/// The wrapper keeps the password and code together in a 64 byte buffer.
-const MAX_PASSWORD: usize = 63 - CODE_LENGTH;
-const START_TIMEOUT: Duration = Duration::from_secs(15);
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Hiro gets to read the password, and to make a device.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(120);
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(50);
+/// What Hiro asks for the code with. It doesn't end the line.
+const CODE_PROMPT: &str = "verification code:";
 
 /// Text that is wiped from memory when dropped and never shown in debug output.
 #[derive(Clone, PartialEq)]
@@ -75,172 +78,116 @@ pub enum Event {
     Finished(Result<(), String>),
 }
 
-/// Why these credentials can't be passed on to the wrapper, if they can't.
+/// Why these credentials can't be passed on to Hiro, if they can't.
 pub fn check(user: &str, password: &Secret) -> Result<(), String> {
     let password = password.as_str();
     let problem = if user.is_empty() || password.is_empty() {
         "Enter your Apple ID and password"
-    } else if user.contains(|c: char| c == ':' || c.is_whitespace() || c.is_control()) {
-        "An Apple ID can't contain spaces or colons"
+    } else if user.contains(|c: char| c.is_whitespace() || c.is_control()) || user.starts_with('-') {
+        "An Apple ID can't contain spaces"
     } else if password.contains(char::is_control) {
-        "The password contains characters the wrapper can't handle"
-    } else if password.trim() != password {
-        "The wrapper can't handle passwords that start or end with a space"
-    } else if password.len() > MAX_PASSWORD {
-        return Err(format!("The wrapper can't handle passwords longer than {MAX_PASSWORD} bytes"));
+        "The password contains characters that can't be passed on"
     } else {
         return Ok(());
     };
     Err(problem.to_string())
 }
 
-/// Whether there is a wrapper installed that nobody has signed in to.
-pub fn is_missing(paths: &Paths) -> bool {
-    let data = paths.login_data();
-    data.is_dir() && !data.join("MUSIC_TOKEN").is_file()
-}
-
 /// A sign-in in progress.
 pub struct Handle {
-    code_path: PathBuf,
+    codes: Sender<String>,
     cancelled: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
 impl Handle {
     pub fn submit_code(&self, code: &str) -> Result<(), String> {
-        // Renamed into place, so the wrapper can't read half a code.
-        let unfinished = self.code_path.with_extension("new");
-        write_private(&unfinished, code.as_bytes())
-            .and_then(|()| fs::rename(&unfinished, &self.code_path))
-            .map_err(|e| format!("Cannot pass on the code: {e}"))
+        self.codes.send(code.to_string()).map_err(|_| "The sign-in has already ended".to_string())
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// Wait until the old login is back in place, or the new one is.
+    /// Wait until Hiro has stopped and the old sign-in is back, if this one failed.
     pub fn join(self) {
         let _ = self.thread.join();
     }
 }
 
-/// Sign in, after stopping `service`. The last event sent is `Finished`.
-pub fn start(
-    paths: &Paths,
-    service: Option<Wrapper>,
-    user: String,
-    password: Secret,
-    send: impl Fn(Event) + Send + Sync + 'static,
-) -> Handle {
+/// Sign in. The last event sent is `Finished`.
+pub fn start(paths: &Paths, user: String, password: Secret, send: impl Fn(Event) + Send + Sync + 'static) -> Handle {
     let paths = paths.clone();
-    let code_path = paths.login_data().join("2fa.txt");
     let cancelled = Arc::new(AtomicBool::new(false));
     let was_cancelled = cancelled.clone();
+    let (codes, code) = mpsc::channel();
     let thread = thread::spawn(move || {
-        drop(service);
-        let result = replace_login(&paths, || sign_in(&paths, &user, password, &was_cancelled, &send));
+        let result = sign_in(&paths, &user, password, &code, &was_cancelled, &send);
+        if let Err(problem) = &result {
+            log(&paths, &format!("sign-in failed: {problem}"));
+        }
         send(Event::Finished(result));
     });
-    Handle { code_path, cancelled, thread }
+    Handle { codes, cancelled, thread }
 }
 
-/// Run `attempt`, putting the old login back if it fails. The wrapper deletes it first thing.
-fn replace_login(
+fn log(paths: &Paths, line: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(paths.hiro_log()) {
+        let _ = file.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+fn sign_in(
     paths: &Paths,
-    attempt: impl FnOnce() -> Result<(), String>,
+    user: &str,
+    password: Secret,
+    code: &Receiver<String>,
+    cancelled: &AtomicBool,
+    send: &(impl Fn(Event) + Sync),
 ) -> Result<(), String> {
-    let _lock = lock(paths)?.ok_or("Another copy of the app is signing in")?;
-    let data = paths.login_data();
-    let unfinished = data.with_file_name("data.unfinished");
-    let backup = backup_path(paths);
-
-    let backup_error = |e| format!("Cannot back up the current login: {e}");
-    remove_dir(&unfinished).map_err(backup_error)?;
-    copy_dir(&data, &unfinished).map_err(backup_error)?;
-    fs::rename(&unfinished, &backup).map_err(backup_error)?;
-
-    match attempt() {
-        Ok(()) => {
-            // Renamed first, so that a half deleted backup is never restored.
-            let _ = fs::rename(&backup, &unfinished).and_then(|()| remove_dir(&unfinished));
-            Ok(())
-        }
-        Err(e) => {
-            restore(paths)?;
-            Err(e)
-        }
+    let state = paths.hiro_state();
+    // Hiro makes the folder itself, and would set aside one that is there already.
+    if !state.join("device.json").is_file() {
+        new_device(paths, user, cancelled)?;
     }
-}
-
-/// Put the login back if a sign-in was interrupted, for example by a power cut.
-pub fn recover(paths: &Paths) -> Result<(), String> {
-    if !backup_path(paths).exists() {
-        return Ok(());
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)
+        .map_err(|e| format!("Cannot create {}: {e}", state.display()))?;
+    // Hiro keeps tokens of the last sign-in there, and wouldn't replace them.
+    let cache = state.join("session.json");
+    let old_cache = state.join("session.json.before-sign-in");
+    if cache.is_file() {
+        fs::rename(&cache, &old_cache).map_err(|e| format!("Cannot set the old sign-in aside: {e}"))?;
     }
-    match lock(paths)? {
-        Some(_lock) => restore(paths),
-        None => Ok(()), // another copy of the app is signing in right now
+    let result = log_in(paths, user, password, code, cancelled, send);
+    if result.is_ok() || !old_cache.is_file() {
+        let _ = fs::remove_file(&old_cache);
+    } else {
+        let _ = fs::rename(&old_cache, &cache);
     }
+    result
 }
 
-fn restore(paths: &Paths) -> Result<(), String> {
-    let data = paths.login_data();
-    remove_dir(&data)
-        .and_then(|()| fs::rename(backup_path(paths), &data))
-        .map_err(|e| {
-            format!("Cannot put the old login back: {e}. It is in {}", backup_path(paths).display())
-        })
-}
-
-fn backup_path(paths: &Paths) -> PathBuf {
-    paths.login_data().with_file_name("data.backup")
-}
-
-/// Held for as long as the returned file is open.
-fn lock(paths: &Paths) -> Result<Option<File>, String> {
-    let path = paths.app_dir.join("login.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => Err(format!("Cannot lock {}: {e}", path.display())),
+/// Make the device that Apple sees this computer as. It is kept for later sign-ins.
+fn new_device(paths: &Paths, user: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    log(paths, "--- making a device");
+    let mut child = hiro::command(paths, &["--json", "device", "new", "--username", user])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| hiro::start_error(paths, &e))?;
+    let output = finish(paths, &mut child, DEVICE_TIMEOUT, cancelled, |_| {})?;
+    if let Some(problem) = hiro::error(&output) {
+        return Err(format!("Cannot make a device for signing in: {problem}"));
     }
-}
-
-fn remove_dir(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// Copy files and folders, readable by the owner only until the permissions are copied too.
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
-    DirBuilder::new().mode(0o700).create(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            fs::copy(entry.path(), target)?;
-        }
+    if !paths.hiro_state().join("device.json").is_file() {
+        return Err("Hiro did not make a device for signing in. See app/hiro.log".to_string());
     }
     Ok(())
-}
-
-fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file =
-        OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(path)?;
-    file.write_all(contents)
 }
 
 /// Deletes the pipe however the sign-in ends.
@@ -252,173 +199,185 @@ impl Drop for Pipe {
     }
 }
 
-fn sign_in(
+fn log_in(
     paths: &Paths,
     user: &str,
     password: Secret,
+    code: &Receiver<String>,
     cancelled: &AtomicBool,
     send: &(impl Fn(Event) + Sync),
 ) -> Result<(), String> {
-    let data = paths.login_data();
-    let _ = fs::remove_file(data.join("2fa.txt"));
-    let pipe = Pipe(data.join("login.args"));
+    log(paths, "--- signing in");
+    let pipe = Pipe(paths.hiro_state().join("password.pipe"));
     let _ = fs::remove_file(&pipe.0);
-    mkfifo(&pipe.0, Mode::S_IRUSR | Mode::S_IWUSR)
-        .map_err(|e| format!("Cannot create a pipe for the password: {e}"))?;
+    mkfifo(&pipe.0, Mode::S_IRUSR | Mode::S_IWUSR).map_err(|e| format!("Cannot create a pipe for the password: {e}"))?;
+    let pipe_path = pipe.0.to_string_lossy().into_owned();
+    let task = ["--json", "login", "--email", user, "--password-file", &pipe_path, "--no-library-init"];
+    let mut child = hiro::command(paths, &task)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| hiro::start_error(paths, &e))?;
+    let input = Mutex::new(child.stdin.take());
 
-    let start_error = |e: io::Error| {
-        format!("Failed to start wrapper at {}: {e}", paths.wrapper_bin.display())
-    };
-    let (output, output_writer) = io::pipe().map_err(start_error)?;
-    let mut command = Command::new(&paths.wrapper_bin);
-    command
-        .current_dir(&paths.app_dir)
-        // As seen from inside the wrapper's own root folder.
-        .env("LITE_ARGS_FILE", "/data/login.args")
-        .stdin(Stdio::null())
-        .stdout(output_writer.try_clone().map_err(start_error)?)
-        .stderr(output_writer)
-        .process_group(0);
-    let mut child = command.spawn().map_err(start_error)?;
-    drop(command); // closes our copies of the pipe, so reading ends when the wrapper does
-    let group = Pid::from_raw(child.id() as i32);
-
-    let mut log = Log::default();
     let ended = AtomicBool::new(false);
-    let sent = thread::scope(|scope| {
-        // Reading blocks, so stopping early is up to another thread.
-        scope.spawn(|| {
-            while !ended.load(Ordering::Relaxed) {
-                if cancelled.load(Ordering::Relaxed) {
-                    let _ = killpg(group, Signal::SIGKILL);
-                    break;
+    let asked = AtomicBool::new(false);
+    let (result, sent) = thread::scope(|scope| {
+        let sender = scope.spawn(|| send_password(&pipe.0, password, &ended));
+        let result = finish(paths, &mut child, SIGN_IN_TIMEOUT, cancelled, |prompt| {
+            if asked.swap(true, Ordering::Relaxed) {
+                return; // Hiro asks once. Anything else is not for us.
+            }
+            send(Event::NeedsCode);
+            let answer = wait_for_code(code, cancelled);
+            let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+            match (answer, input.as_mut()) {
+                (Some(code), Some(input)) => {
+                    let _ = input.write_all(format!("{code}\n").as_bytes());
                 }
-                sleep(POLL);
+                // Hiro gives up on an empty answer.
+                _ => drop(input.take()),
             }
-        });
-        let sending = scope.spawn(|| {
-            let sent = send_credentials(&pipe.0, user, password, &ended);
-            if sent.is_err() {
-                let _ = killpg(group, Signal::SIGKILL);
-            }
-            sent
-        });
-        for_each_line(output, |line| match log.read(&line) {
-            Some(Step::NeedsCode) => send(Event::NeedsCode),
-            Some(Step::WrongCode) => {
-                let _ = killpg(group, Signal::SIGKILL);
-            }
-            None => {}
+            let _ = prompt;
         });
         ended.store(true, Ordering::Relaxed);
-        sending.join().expect("sending thread panicked")
+        (result, sender.join().unwrap_or_else(|_| Err("Cannot pass on the password".to_string())))
     });
-    stop(&mut child, group);
-    let _ = fs::remove_file(data.join("2fa.txt"));
-
     if cancelled.load(Ordering::Relaxed) {
         return Err("Sign-in cancelled".to_string());
     }
-    log.result()?;
+    let output = result?;
+    if let Some(problem) = hiro::error(&output) {
+        return Err(explain(&problem, asked.load(Ordering::Relaxed)));
+    }
     sent?;
-    if data.join("MUSIC_TOKEN").is_file() {
-        Ok(())
+    if !hiro::is_signed_in(paths) {
+        return Err("Hiro did not save a sign-in. See app/hiro.log".to_string());
+    }
+    if let Some(storefront) = hiro::storefront(paths) {
+        let _ = paths.set_storefront(&storefront);
+    }
+    Ok(())
+}
+
+fn wait_for_code(code: &Receiver<String>, cancelled: &AtomicBool) -> Option<String> {
+    let deadline = Instant::now() + CODE_TIMEOUT;
+    while Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
+        match code.recv_timeout(POLL) {
+            Ok(code) => return Some(code),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+/// What went wrong, in words that say what to do.
+fn explain(problem: &str, asked_for_code: bool) -> String {
+    let lower = problem.to_lowercase();
+    if lower.contains("2fa requires a code") || lower.contains("must contain exactly six digits") {
+        "No code was entered in time".to_string()
+    } else if asked_for_code && (lower.contains("code") || lower.contains("verification")) {
+        format!("That code was not accepted. Sign in again to get a new one ({problem})")
+    } else if lower.contains("slot") {
+        format!("{problem}. Apple allows only so many devices: remove one with `hiro device slots` and `hiro device unbind`")
     } else {
-        Err("The wrapper did not save a login".to_string())
+        problem.to_string()
     }
 }
 
-/// Write the wrapper's arguments once it opens the pipe. Opening it any sooner would block.
-fn send_credentials(
-    pipe: &Path,
-    user: &str,
-    password: Secret,
-    ended: &AtomicBool,
-) -> Result<(), String> {
+/// Write the password once Hiro opens the pipe. Opening it any sooner would block.
+fn send_password(pipe: &Path, password: Secret, ended: &AtomicBool) -> Result<(), String> {
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline && !ended.load(Ordering::Relaxed) {
-        let opened =
-            OpenOptions::new().write(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(pipe);
+        let opened = OpenOptions::new().write(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(pipe);
         if let Ok(mut opened) = opened {
-            let mut arguments = Zeroizing::new(String::with_capacity(1024));
-            for part in ["--code-from-file\n--login\n", user, ":", password.as_str(), "\n"] {
-                arguments.push_str(part);
-            }
-            return opened
-                .write_all(arguments.as_bytes())
-                .map_err(|e| format!("Cannot pass on the password: {e}"));
+            let mut line = Zeroizing::new(String::with_capacity(Secret::CAPACITY + 1));
+            line.push_str(password.as_str());
+            line.push('\n');
+            return opened.write_all(line.as_bytes()).map_err(|e| format!("Cannot pass on the password: {e}"));
         }
         sleep(POLL);
     }
-    Err("The wrapper did not ask for the password".to_string())
+    Err("Hiro did not ask for the password".to_string())
 }
 
-/// Make sure nothing is left that could still write to the login folder.
-fn stop(child: &mut Child, group: Pid) {
-    let _ = killpg(group, Signal::SIGKILL);
+/// Log what Hiro says until it ends, calling `on_prompt` when it asks for the code, and return
+/// what it printed on stdout. It is stopped once `limit` has passed or the sign-in is cancelled.
+fn finish(
+    paths: &Paths,
+    child: &mut Child,
+    limit: Duration,
+    cancelled: &AtomicBool,
+    mut on_prompt: impl FnMut(&str),
+) -> Result<String, String> {
+    let group = Pid::from_raw(child.id() as i32);
+    let (mut output, progress) = (child.stdout.take(), child.stderr.take());
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(output) = &mut output {
+            let _ = output.read_to_string(&mut text);
+        }
+        text
+    });
+    // Lines come as they are, and a prompt as soon as it is printed.
+    let (lines, said) = mpsc::channel();
+    let listener = thread::spawn(move || {
+        let Some(mut progress) = progress else { return };
+        let mut pending = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(read) = progress.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&buffer[..read]);
+            while let Some(end) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                let _ = lines.send((strip_controls(&String::from_utf8_lossy(&line)), false));
+            }
+            let partial = strip_controls(&String::from_utf8_lossy(&pending));
+            if partial.trim_end().ends_with(CODE_PROMPT) {
+                pending.clear();
+                let _ = lines.send((partial, true));
+            }
+        }
+        if !pending.is_empty() {
+            let _ = lines.send((strip_controls(&String::from_utf8_lossy(&pending)), false));
+        }
+    });
+
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
+    loop {
+        if cancelled.load(Ordering::Relaxed) || Instant::now() > deadline {
+            timed_out = !cancelled.load(Ordering::Relaxed);
+            let _ = killpg(group, Signal::SIGKILL);
+            break;
+        }
+        match said.recv_timeout(POLL) {
+            Ok((line, is_prompt)) => {
+                let line = line.trim();
+                if !line.is_empty() {
+                    log(paths, line);
+                }
+                if is_prompt {
+                    on_prompt(line);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
     let _ = child.wait();
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    while killpg(group, None).is_ok() && Instant::now() < deadline {
-        sleep(POLL);
+    let _ = killpg(group, Signal::SIGKILL);
+    let _ = listener.join();
+    let output = reader.join().unwrap_or_default();
+    if timed_out {
+        return Err("Signing in took too long".to_string());
     }
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    NeedsCode,
-    WrongCode,
-}
-
-/// What the wrapper's output says about the sign-in.
-#[derive(Default)]
-struct Log {
-    asked_for_code: bool,
-    wrong_code: bool,
-    complete: bool,
-    server_message: Option<String>,
-    last_problem: Option<String>,
-}
-
-impl Log {
-    fn read(&mut self, line: &str) -> Option<Step> {
-        if line.contains("Enter your 2FA code into") {
-            if self.asked_for_code {
-                self.wrong_code = true;
-                return Some(Step::WrongCode);
-            }
-            self.asked_for_code = true;
-            return Some(Step::NeedsCode);
-        }
-        if line.contains("login complete") {
-            self.complete = true;
-        } else if let Some((_, message)) = line.split_once("server message: ") {
-            self.server_message = Some(message.to_string());
-        } else if line.contains("2FA code timeout") {
-            self.last_problem = Some("No code was entered in time".to_string());
-        } else if let Some((_, message)) = line.split_once("auth error: ") {
-            self.last_problem = Some(format!("Apple refused the sign-in ({message})"));
-        } else if line.contains("uid_map: Operation not permitted") {
-            self.last_problem = Some("AppArmor is blocking the wrapper, see the logs".to_string());
-        } else if self.last_problem.is_none()
-            && let Some((_, message)) = line.split_once("[ERROR] ")
-        {
-            self.last_problem = Some(message.to_string());
-        }
-        None
-    }
-
-    fn result(self) -> Result<(), String> {
-        if self.wrong_code {
-            return Err("That code was not accepted. Sign in again to get a new one".to_string());
-        }
-        if self.complete {
-            return Ok(());
-        }
-        Err(self
-            .server_message
-            .or(self.last_problem)
-            .unwrap_or_else(|| "The wrapper stopped before signing in".to_string()))
-    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -432,18 +391,10 @@ mod tests {
     }
 
     #[test]
-    fn credentials_the_wrapper_cannot_take() {
-        assert!(check("me@example.com", &secret("pass: word")).is_ok());
-        assert!(check("me@example.com", &secret(&"x".repeat(57))).is_ok());
-        for (user, password) in [
-            ("", "x"),
-            ("me", ""),
-            ("me:you", "x"),
-            ("me", " x"),
-            ("me", "x "),
-            ("me", "x\ny"),
-            ("me", &"x".repeat(58)),
-        ] {
+    fn credentials_that_cannot_be_passed_on() {
+        assert!(check("me@example.com", &secret("pass: word ")).is_ok());
+        assert!(check("me@example.com", &secret(&"x".repeat(200))).is_ok());
+        for (user, password) in [("", "x"), ("me", ""), ("me you", "x"), ("--help", "x"), ("me", "x\ny")] {
             assert!(check(user, &secret(password)).is_err(), "{user:?} {password:?}");
         }
     }
@@ -453,74 +404,70 @@ mod tests {
         assert_eq!(format!("{:?}", secret("password")), "<hidden>");
     }
 
-    fn read(lines: &[&str]) -> (Vec<Step>, Result<(), String>) {
-        let mut log = Log::default();
-        let steps = lines.iter().filter_map(|line| log.read(line)).collect();
-        (steps, log.result())
+    #[test]
+    fn explaining_problems() {
+        assert_eq!(explain("2FA requires a code; use --two-factor", true), "No code was entered in time");
+        assert!(explain("verification failed", true).contains("not accepted"));
+        assert_eq!(explain("Your Apple ID or password was incorrect", false), "Your Apple ID or password was incorrect");
     }
 
+    /// A pretend Hiro: reads the password from the pipe, asks for a code, and saves a sign-in.
     #[test]
-    fn reading_the_wrapper() {
-        let code = "2026 [WARN ] Enter your 2FA code into data/2fa.txt";
-        assert_eq!(read(&["[INFO ] login complete, exiting"]), (vec![], Ok(())));
-        assert_eq!(read(&[code, "[INFO ] login complete, exiting"]), (vec![Step::NeedsCode], Ok(())));
+    fn signing_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rs-rip-login-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hiro");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+for last; do :; done
+state=$last
+case "$*" in
+  *"device new"*) echo '{}' > "$state/device.json"; echo '{"ok": true}' ;;
+  *login*)
+    while [ "$1" != --password-file ]; do shift; done
+    read -r password < "$2"
+    printf '[hiro] login: starting\nSix-digit verification code: ' >&2
+    read -r code
+    if [ "$password" = "pass word" ] && [ "$code" = 123456 ]; then
+      echo '{"storefront": "143441-1,29"}' > "$state/store.json"; echo '{"ok": true}'
+    else
+      echo '{"ok": false, "error": {"message": "[auth] verification failed"}}'
+    fi ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths { app_dir: dir.clone(), hiro_bin: script };
+        fs::create_dir_all(paths.hiro_state()).unwrap();
+        fs::write(paths.hiro_state().join("session.json"), "old").unwrap();
 
-        let (steps, result) = read(&[code, code]);
-        assert_eq!(steps, [Step::NeedsCode, Step::WrongCode]);
-        assert!(result.unwrap_err().contains("not accepted"));
-
-        let (_, result) =
-            read(&["[WARN ] server message: Wrong password.", "[WARN ] auth error: code=-5000, message=x"]);
-        assert_eq!(result, Err("Wrong password.".to_string()));
-        let (_, result) = read(&[code, "[WARN ] 2FA code timeout (60s), aborting login", "[ERROR] other"]);
-        assert_eq!(result, Err("No code was entered in time".to_string()));
-        assert!(read(&[]).1.is_err());
-    }
-
-    #[test]
-    fn a_failed_attempt_keeps_the_old_login() {
-        let app_dir = std::env::temp_dir().join(format!("rs-rip-login-{}", std::process::id()));
-        let paths = Paths {
-            amdl_bin: app_dir.join("amdl"),
-            wrapper_bin: app_dir.join("wrapper"),
-            app_dir: app_dir.clone(),
+        let attempt = |code: &'static str| {
+            let (events, received) = mpsc::channel();
+            let handle = start(&paths, "me@example.com".into(), secret("pass word"), move |event| {
+                let _ = events.send(event);
+            });
+            assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), Event::NeedsCode);
+            handle.submit_code(code).unwrap();
+            let finished = received.recv_timeout(Duration::from_secs(10)).unwrap();
+            handle.join();
+            finished
         };
-        let token = paths.login_data().join("MUSIC_TOKEN");
-        let nested = paths.login_data().join("mpl_db/kvs");
-        fs::create_dir_all(nested.parent().unwrap()).unwrap();
-        fs::write(&token, "old").unwrap();
-        fs::write(&nested, "old").unwrap();
-        let state = || (fs::read_to_string(&token).ok(), fs::read_to_string(&nested).ok());
-        let old = (Some("old".to_string()), Some("old".to_string()));
+        let wrong = attempt("654321");
+        let old_kept = fs::read_to_string(paths.hiro_state().join("session.json")).ok();
+        let right = attempt("123456");
+        let signed_in = hiro::is_signed_in(&paths);
+        let cache_gone = !paths.hiro_state().join("session.json").exists();
+        let log = fs::read_to_string(paths.hiro_log()).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
 
-        let failed = replace_login(&paths, || {
-            fs::remove_file(&token).unwrap();
-            fs::write(&nested, "broken").unwrap();
-            assert!(replace_login(&paths, || Ok(())).is_err(), "only one sign-in at a time");
-            assert_eq!(recover(&paths), Ok(()), "another copy starting up leaves it alone");
-            assert!(backup_path(&paths).exists());
-            Err("refused".to_string())
-        });
-        let after_failure = state();
-
-        let succeeded = replace_login(&paths, || {
-            fs::write(&token, "new").unwrap();
-            Ok(())
-        });
-        let after_success = state();
-        let backup_left = backup_path(&paths).exists();
-
-        // As if the power went out halfway through.
-        copy_dir(&paths.login_data(), &backup_path(&paths)).unwrap();
-        fs::remove_file(&token).unwrap();
-        let recovered = recover(&paths).and_then(|()| fs::read_to_string(&token).map_err(|e| e.to_string()));
-        fs::remove_dir_all(&app_dir).unwrap();
-
-        assert_eq!(failed, Err("refused".to_string()));
-        assert_eq!(after_failure, old);
-        assert_eq!(succeeded, Ok(()));
-        assert_eq!(after_success.0.as_deref(), Some("new"));
-        assert!(!backup_left);
-        assert_eq!(recovered.as_deref(), Ok("new"));
+        assert!(matches!(wrong, Event::Finished(Err(e)) if e.contains("not accepted")));
+        assert_eq!(old_kept.as_deref(), Some("old"), "a failed sign-in keeps the old one");
+        assert_eq!(right, Event::Finished(Ok(())));
+        assert!(signed_in && cache_gone);
+        assert!(!log.contains("pass word"));
     }
 }

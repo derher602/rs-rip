@@ -1,14 +1,16 @@
-//! Where things are, and the few config.yaml values we need ourselves.
+//! Where things are, and the music folders, kept in config.json.
 
 use std::env;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::download::Format;
 
-const WRAPPER_BIN_NAME: &str = "wrapper-lite-rootless";
-const AMDL_BIN_NAME: &str = "amdl";
+/// Where install.sh puts Hiro, inside `app/`.
+const HIRO_BIN: &str = "hiro/bin/hiro";
 
 /// Base directory that `app/` is resolved against.
 /// Debug builds use the project root; release builds use the executable's directory.
@@ -30,12 +32,67 @@ fn env_or(var: &str, default: PathBuf) -> PathBuf {
     env::var_os(var).map(PathBuf::from).unwrap_or(default)
 }
 
-/// `app/` holds amdl, config.yaml and wrapper-lite-rootless.
+/// `app/` holds Hiro, its sign-in, and what rs-rip keeps.
 #[derive(Clone)]
 pub struct Paths {
     pub app_dir: PathBuf,
-    pub amdl_bin: PathBuf,
-    pub wrapper_bin: PathBuf,
+    pub hiro_bin: PathBuf,
+}
+
+/// The music folders and country, as saved in config.json. Folders may be relative to `app/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Config {
+    lossless: String,
+    atmos: String,
+    aac: String,
+    video: String,
+    storefront: String,
+}
+
+impl Default for Config {
+    /// The folders amdl used when it wasn't told otherwise.
+    fn default() -> Self {
+        Self {
+            lossless: "AM-DL downloads".to_string(),
+            atmos: "AM-DL-Atmos downloads".to_string(),
+            aac: "AM-DL-AAC downloads".to_string(),
+            video: "AM-DL-MV downloads".to_string(),
+            storefront: "us".to_string(),
+        }
+    }
+}
+
+impl Config {
+    fn folder(&self, format: Format) -> &str {
+        match format {
+            Format::Lossless => &self.lossless,
+            Format::Atmos => &self.atmos,
+            Format::Aac => &self.aac,
+            Format::Video => &self.video,
+        }
+    }
+
+    /// What amdl's config.yaml said, from when rs-rip ran amdl.
+    fn from_amdl(config: &str) -> Self {
+        let value = |setting: Setting| find_value(config, &setting.key(config)?);
+        let usual = Config::default();
+        Self {
+            lossless: value(Setting::LosslessFolder).unwrap_or(usual.lossless),
+            atmos: value(Setting::AtmosFolder).unwrap_or(usual.atmos),
+            aac: value(Setting::AacFolder).unwrap_or(usual.aac),
+            video: value(Setting::VideoFolder).unwrap_or(usual.video),
+            storefront: value(Setting::Storefront)
+                .map(|value| value.to_lowercase())
+                .filter(|value| is_storefront(value))
+                .unwrap_or(usual.storefront),
+        }
+    }
+}
+
+/// A two-letter country, as in "us".
+pub fn is_storefront(text: &str) -> bool {
+    text.len() == 2 && text.chars().all(|c| c.is_ascii_lowercase())
 }
 
 impl Paths {
@@ -47,19 +104,22 @@ impl Paths {
                 app_dir.display()
             ));
         }
-        Ok(Self {
-            amdl_bin: env_or("AMDL_PATH", app_dir.join(AMDL_BIN_NAME)),
-            wrapper_bin: env_or("WRAPPER_PATH", app_dir.join(WRAPPER_BIN_NAME)),
-            app_dir,
-        })
+        Ok(Self { hiro_bin: env_or("HIRO_PATH", app_dir.join(HIRO_BIN)), app_dir })
     }
 
-    pub fn wrapper_log(&self) -> PathBuf {
-        self.app_dir.join("wrapper.log")
+    /// Hiro's device and sign-in.
+    pub fn hiro_state(&self) -> PathBuf {
+        self.app_dir.join("hiro-state")
     }
 
-    pub fn amdl_log(&self) -> PathBuf {
-        self.app_dir.join("amdl.log")
+    /// What Hiro said while signing in.
+    pub fn hiro_log(&self) -> PathBuf {
+        self.app_dir.join("hiro.log")
+    }
+
+    /// What Hiro said while downloading.
+    pub fn downloads_log(&self) -> PathBuf {
+        self.app_dir.join("downloads.log")
     }
 
     pub fn history(&self) -> PathBuf {
@@ -70,26 +130,80 @@ impl Paths {
         self.app_dir.join("library.json")
     }
 
+    /// What checking files for damage found.
+    pub fn checks(&self) -> PathBuf {
+        self.app_dir.join("checks.json")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.app_dir.join("settings.json")
     }
 
-    /// The wrapper's data, which includes the saved login.
-    pub fn login_data(&self) -> PathBuf {
-        self.app_dir.join("rootfs/data")
+    fn config_file(&self) -> PathBuf {
+        self.app_dir.join("config.json")
     }
 
-    /// The country used for searches and for links without one, or "us" like amdl.
+    /// The saved config. The first time, what amdl's config.yaml said is taken over and saved.
+    /// A config.json that can't be read is an error, so that its folders aren't lost.
+    fn read_config(&self) -> Result<Config, String> {
+        let path = self.config_file();
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                return serde_json::from_str(&text)
+                    .map_err(|e| format!("{} can't be read ({e}). Fix it, or delete it to start over", path.display()));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("Cannot read {}: {e}", path.display()));
+            }
+            Err(_) => {}
+        }
+        let config = match fs::read_to_string(self.app_dir.join("config.yaml")) {
+            Ok(old) => Config::from_amdl(&old),
+            Err(_) => Config::default(),
+        };
+        let _ = self.save_config(&config);
+        Ok(config)
+    }
+
+    /// For showing and searching. Downloads check `config_problem` first, so they never go to
+    /// the usual folders by mistake.
+    fn config(&self) -> Config {
+        self.read_config().unwrap_or_default()
+    }
+
+    /// Why config.json can't be used, if it can't.
+    pub fn config_problem(&self) -> Option<String> {
+        self.read_config().err()
+    }
+
+    fn save_config(&self, config: &Config) -> Result<(), String> {
+        let path = self.config_file();
+        let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+        let copy = path.with_extension("json.new");
+        fs::write(&copy, json)
+            .and_then(|()| fs::rename(&copy, &path))
+            .map_err(|e| format!("Cannot save {}: {e}", path.display()))
+    }
+
+    /// The country used for searches and for links without one.
     pub fn storefront(&self) -> String {
-        self.config_value(Setting::Storefront)
-            .map(|value| value.to_lowercase())
-            .filter(|value| value.len() == 2)
-            .unwrap_or_else(|| "us".to_string())
+        self.config().storefront
     }
 
-    /// Where amdl saves songs in this format.
+    /// Remember the country of the account that signed in.
+    pub fn set_storefront(&self, storefront: &str) -> Result<(), String> {
+        let mut config = self.read_config()?;
+        if !is_storefront(storefront) || config.storefront == storefront {
+            return Ok(());
+        }
+        config.storefront = storefront.to_string();
+        self.save_config(&config)
+    }
+
+    /// Where songs in this format are saved.
     pub fn save_dir(&self, format: Format) -> Option<PathBuf> {
-        self.config_value(save_dir_key(format)?).map(|dir| self.app_dir.join(dir))
+        let folder = self.config().folder(format).trim().to_string();
+        (!folder.is_empty()).then(|| self.app_dir.join(folder))
     }
 
     /// Use other music folders, creating them if needed. Only touches what is different.
@@ -120,60 +234,98 @@ impl Paths {
         if changes.is_empty() {
             return Ok(());
         }
-
-        let error = |e: io::Error| format!("Cannot change config.yaml: {e}");
-        // Follow a link, so that it isn't replaced by a file.
-        let path = self.app_dir.join("config.yaml").canonicalize().map_err(error)?;
-        let mut config = fs::read_to_string(&path).map_err(error)?;
+        let mut config = self.read_config()?;
         for (format, folder) in changes {
-            let key = save_dir_key(format).expect("these formats have folders").key(&config);
-            let folder = folder.to_str().ok_or("That folder name is not valid text")?;
-            config = replace_value(&config, key, folder);
+            let folder = folder.to_str().ok_or("That folder name is not valid text")?.to_string();
+            match format {
+                Format::Lossless => config.lossless = folder,
+                _ => config.atmos = folder,
+            }
         }
-        // Copying first keeps the permissions, as the file holds a token.
-        let copy = path.with_extension("yaml.new");
-        fs::copy(&path, &copy)
-            .and_then(|_| fs::write(&copy, config))
-            .and_then(|()| fs::rename(&copy, &path))
-            .map_err(error)
-    }
-
-    fn config_value(&self, setting: Setting) -> Option<String> {
-        let config = fs::read_to_string(self.app_dir.join("config.yaml")).ok()?;
-        find_value(&config, setting.key(&config))
+        self.save_config(&config)
     }
 }
 
-/// The amdl settings this app uses. Newer amdl versions group settings in sections, as in
-/// "paths:" then "  alac: ...", where older ones have "alac-save-folder: ..." at the top.
-#[derive(Clone, Copy)]
+/// The settings that are taken over from amdl's config.yaml. Newer amdl versions group settings
+/// in sections, as in "paths:" then "  alac: ...", where older ones have "alac-save-folder: ..."
+/// at the top.
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Setting {
     Storefront,
     LosslessFolder,
     AtmosFolder,
+    AacFolder,
+    VideoFolder,
 }
 
 impl Setting {
-    /// Its name in this config: "section.name" for the newer layout.
-    fn key(self, config: &str) -> &'static str {
+    /// Its name in the older layout, with everything at the top.
+    fn flat_name(self) -> &'static str {
+        match self {
+            Setting::Storefront => "storefront",
+            Setting::LosslessFolder => "alac-save-folder",
+            Setting::AtmosFolder => "atmos-save-folder",
+            Setting::AacFolder => "aac-save-folder",
+            Setting::VideoFolder => "mv-save-folder",
+        }
+    }
+
+    /// Where it goes in the newer layout, for the ones whose place is known.
+    fn grouped_key(self) -> Option<&'static str> {
+        match self {
+            Setting::Storefront => Some("general.storefront"),
+            Setting::LosslessFolder => Some("paths.alac"),
+            Setting::AtmosFolder => Some("paths.atmos"),
+            Setting::AacFolder => Some("paths.aac"),
+            Setting::VideoFolder => Some("paths.mv"),
+        }
+    }
+
+    /// Its name in this config: "section.name" for the newer layout. There, settings whose
+    /// place isn't known are looked for by their old name, and if they aren't there, there is
+    /// no telling where they would go.
+    fn key(self, config: &str) -> Option<String> {
         let is_grouped = config.lines().any(|line| matches!(line.trim_end(), "general:" | "paths:" | "media:"));
-        match (self, is_grouped) {
-            (Setting::Storefront, true) => "general.storefront",
-            (Setting::Storefront, false) => "storefront",
-            (Setting::LosslessFolder, true) => "paths.alac",
-            (Setting::LosslessFolder, false) => "alac-save-folder",
-            (Setting::AtmosFolder, true) => "paths.atmos",
-            (Setting::AtmosFolder, false) => "atmos-save-folder",
+        match self.grouped_key() {
+            _ if !is_grouped => Some(self.flat_name().to_string()),
+            Some(key) => Some(key.to_string()),
+            None => find_key(config, &[self.flat_name()]),
         }
     }
 }
 
-fn save_dir_key(format: Format) -> Option<Setting> {
-    match format {
-        Format::Lossless => Some(Setting::LosslessFolder),
-        Format::Atmos => Some(Setting::AtmosFolder),
-        Format::Video => None,
+/// Where a setting with one of these names is: "name" at the top, or "section.name" directly
+/// inside a section.
+fn find_key(config: &str, names: &[&str]) -> Option<String> {
+    let lines: Vec<&str> = config.lines().collect();
+    let name_of = |text: &str| text.split_once(':').map(|(name, _)| name.trim_end().to_string());
+    let mut section: Option<String> = None;
+    for line in &lines {
+        let text = line.trim_start();
+        if text.trim().is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let Some(name) = name_of(text) else { continue };
+        if line.len() == text.len() {
+            let rest = text.split_once(':').map(|(_, rest)| rest.trim()).unwrap_or_default();
+            if rest.is_empty() || rest.starts_with('#') {
+                section = Some(name);
+            } else {
+                section = None;
+                if names.contains(&name.as_str()) {
+                    return Some(name);
+                }
+            }
+        } else if let Some(section) = &section
+            && names.contains(&name.as_str())
+        {
+            let key = format!("{section}.{name}");
+            if find_line(&lines, &key).is_some() {
+                return Some(key);
+            }
+        }
     }
+    None
 }
 
 /// Which line holds a setting, and where its value starts. `key` is "name" for one at the top,
@@ -236,42 +388,6 @@ fn check_writable(folder: &Path) -> io::Result<()> {
     fs::remove_file(test)
 }
 
-/// Change a value, keeping its comment and everything around it.
-fn replace_value(config: &str, key: &str, value: &str) -> String {
-    let quoted = format!("'{}'", value.replace('\'', "''"));
-    let mut lines: Vec<String> = config.split_inclusive('\n').map(str::to_string).collect();
-    let found = find_line(&lines.iter().map(String::as_str).collect::<Vec<_>>(), key);
-    if let Some((at, value_start)) = found {
-        let line = &lines[at];
-        let old = &line[value_start..];
-        let comment = old[old.len() - after_value(old).len()..].trim_end_matches(['\r', '\n']);
-        let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-        lines[at] = format!("{} {quoted}{comment}{ending}", &line[..value_start]);
-        return lines.concat();
-    }
-    let mut out = lines.concat();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    match key.split_once('.') {
-        None => out.push_str(&format!("{key}: {quoted}\n")),
-        Some((section, name)) => {
-            let heading = format!("{section}:");
-            match out.lines().position(|line| line.trim_end() == heading) {
-                // At the start of its section, where it can't end up inside a nested group.
-                Some(at) => {
-                    let mut lines: Vec<&str> = out.split_inclusive('\n').collect();
-                    let new = format!("  {name}: {quoted}\n");
-                    lines.insert(at + 1, &new);
-                    return lines.concat();
-                }
-                None => out.push_str(&format!("{heading}\n  {name}: {quoted}\n")),
-            }
-        }
-    }
-    out
-}
-
 /// Whatever follows a value on its line, which can only be spaces and a comment.
 fn after_value(text: &str) -> &str {
     let value = text.trim_start();
@@ -315,27 +431,13 @@ mod tests {
 
     #[test]
     fn config_values() {
-        let config = "a: plain words\nb: \"quo # ted\" # note\nc: us   # note\nd: \"\"\n";
+        let config = "a: plain words\nb: \"quo # ted\" # note\nc: us   # note\nd: \"\"\ne: 'it''s' # x\n";
         assert_eq!(find_value(config, "a").as_deref(), Some("plain words"));
         assert_eq!(find_value(config, "b").as_deref(), Some("quo # ted"));
         assert_eq!(find_value(config, "c").as_deref(), Some("us"));
         assert_eq!(find_value(config, "d"), None);
-        assert_eq!(find_value(config, "e"), None);
-    }
-
-    #[test]
-    fn replacing_values() {
-        let config = "# top\na: old   # note\nb: \"x # y\" # two\nc: 'it''s' # three\nabc: 1\nd:   # empty\n";
-        let mut new = config.to_string();
-        for key in ["a", "b", "c", "d", "e"] {
-            new = replace_value(&new, key, "/it's # new");
-            assert_eq!(find_value(&new, key).as_deref(), Some("/it's # new"), "{key}\n{new}");
-        }
-        let quoted = "'/it''s # new'";
-        let expected = format!(
-            "# top\na: {quoted} # note\nb: {quoted} # two\nc: {quoted} # three\nabc: 1\nd: {quoted} # empty\ne: {quoted}\n"
-        );
-        assert_eq!(new.replace("   #", " #").replace("  #", " #"), expected);
+        assert_eq!(find_value(config, "e").as_deref(), Some("it's"));
+        assert_eq!(find_value(config, "f"), None);
     }
 
     #[test]
@@ -344,54 +446,71 @@ mod tests {
             media:\n  mv:\n    alac: nested\n  alac-max: 1\npaths:   # folders\n\
             \n  # Save folder for ALAC\n  alac: \"AM-Lossless\"  # ALAC\n  atmos: 'AM-Atmos'\n\
             metadata:\n  alac: wrong\n";
-        assert_eq!(Setting::Storefront.key(config), "general.storefront");
+        assert_eq!(Setting::Storefront.key(config).as_deref(), Some("general.storefront"));
         assert_eq!(find_value(config, "general.storefront").as_deref(), Some("jp"));
         assert_eq!(find_value(config, "paths.alac").as_deref(), Some("AM-Lossless"));
         assert_eq!(find_value(config, "paths.atmos").as_deref(), Some("AM-Atmos"));
         assert_eq!(find_value(config, "media.alac"), None, "only the section's own settings");
         assert_eq!(find_value(config, "alac"), None, "not a top-level one");
+        assert_eq!(Setting::LosslessFolder.key("alac-save-folder: x\n").as_deref(), Some("alac-save-folder"));
 
-        let new = replace_value(config, "paths.alac", "/music/it's");
-        assert!(new.contains("\n  alac: '/music/it''s'  # ALAC\n  atmos: 'AM-Atmos'\n"), "{new}");
-        assert_eq!(new.lines().count(), config.lines().count());
-        let added = replace_value("general:\n  proxy: \"\"\npaths:\n  aac: x\n  mv:\n    max: 1\n", "paths.atmos", "/a");
-        assert_eq!(added, "general:\n  proxy: \"\"\npaths:\n  atmos: '/a'\n  aac: x\n  mv:\n    max: 1\n");
-        assert_eq!(find_value(&added, "paths.atmos").as_deref(), Some("/a"));
-        let section = replace_value("general:\n  proxy: \"\"\n", "paths.alac", "/l");
-        assert_eq!(find_value(&section, "paths.alac").as_deref(), Some("/l"));
-        assert_eq!(Setting::LosslessFolder.key("alac-save-folder: x\n"), "alac-save-folder");
+        let taken = Config::from_amdl(config);
+        assert_eq!((taken.lossless.as_str(), taken.atmos.as_str(), taken.storefront.as_str()), ("AM-Lossless", "AM-Atmos", "jp"));
+        assert_eq!(taken.aac, Config::default().aac, "not set there");
+    }
+
+    fn temporary_paths(name: &str) -> (PathBuf, Paths) {
+        let dir = env::temp_dir().join(format!("rs-rip-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), Paths { hiro_bin: dir.join("hiro"), app_dir: dir })
+    }
+
+    #[test]
+    fn taking_over_amdls_folders() {
+        let (dir, paths) = temporary_paths("config-import");
+        fs::write(dir.join("config.yaml"), "storefront: \"JP\"\nalac-save-folder: '/music/Lossless'\n").unwrap();
+        assert_eq!(paths.save_dir(Format::Lossless), Some(PathBuf::from("/music/Lossless")));
+        assert_eq!(paths.save_dir(Format::Atmos), Some(dir.join("AM-DL-Atmos downloads")), "amdl's usual one");
+        assert_eq!(paths.storefront(), "jp");
+        // From now on config.json counts, even if config.yaml goes.
+        fs::remove_file(dir.join("config.yaml")).unwrap();
+        assert_eq!(paths.save_dir(Format::Lossless), Some(PathBuf::from("/music/Lossless")));
+        paths.set_storefront("gb").unwrap();
+        paths.set_storefront("nonsense").unwrap();
+        assert_eq!(paths.storefront(), "gb");
+
+        // A broken file is reported and left as it is.
+        fs::write(dir.join("config.json"), "{\"lossless\": \"/mine\",}").unwrap();
+        let problem = paths.config_problem();
+        let refused = paths.set_storefront("jp");
+        let after = fs::read_to_string(dir.join("config.json")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(problem.unwrap().contains("can't be read"));
+        assert!(refused.is_err());
+        assert_eq!(after, "{\"lossless\": \"/mine\",}");
     }
 
     #[test]
     fn changing_music_folders() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = env::temp_dir().join(format!("rs-rip-config-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let paths = Paths { amdl_bin: dir.join("a"), wrapper_bin: dir.join("w"), app_dir: dir.clone() };
-        let file = dir.join("config.yaml");
-        fs::write(&file, "secret: token\nalac-save-folder: ALAC\natmos-save-folder: Atmos # note\n").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-
+        let (dir, paths) = temporary_paths("config");
         let text = |name: &str| dir.join(name).to_str().unwrap().to_string();
-        let unchanged = paths.set_save_dirs(&text("ALAC"), &text("Atmos"));
-        let before = fs::read_to_string(&file).unwrap();
+        let unchanged = paths.set_save_dirs(&text("AM-DL downloads"), &text("AM-DL-Atmos downloads"));
         let same = paths.set_save_dirs(&text("New"), &(text("New") + "/"));
         let relative = paths.set_save_dirs("Music", &text("Atmos"));
         let denied = paths.set_save_dirs("/proc/nope", &text("Atmos"));
         let changed = paths.set_save_dirs(&text("New 夜/One"), &text("Atmos"));
-        let after = fs::read_to_string(&file).unwrap();
-        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         let (lossless, created) = (paths.save_dir(Format::Lossless), dir.join("New 夜/One").is_dir());
+        let atmos = paths.save_dir(Format::Atmos);
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(unchanged, Ok(()));
-        assert!(before.contains("alac-save-folder: ALAC\n"));
         assert!(same.unwrap_err().contains("two different"));
         assert!(relative.unwrap_err().contains("full path"));
         assert!(denied.unwrap_err().contains("Cannot write"));
         assert_eq!(changed, Ok(()));
-        assert!(after.starts_with("secret: token\n") && after.ends_with("atmos-save-folder: Atmos # note\n"));
-        assert_eq!((mode, created), (0o600, true));
+        assert!(created);
         assert_eq!(lossless, Some(dir.join("New 夜/One")));
+        assert_eq!(atmos, Some(dir.join("Atmos")));
     }
 }

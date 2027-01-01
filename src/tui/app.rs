@@ -1,24 +1,34 @@
 //! What the app knows and how it reacts to keys. No drawing and no I/O.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::ui::LOG_LINES;
+use crate::check::{self, Damaged, Problem};
 use crate::formats;
 use crate::download::{self, Format, Job, JobState, PICKED_MARK, Progress, SongResult};
 use crate::history::{History, Record};
 use crate::library::{self, AlbumHave, Have, Library};
 use crate::link::{self, Link};
+use crate::playlist;
+use crate::redownload;
 use crate::login::{self, CODE_LENGTH, CODE_TIMEOUT, Secret};
 use crate::search::{Item, Kind, Track};
-use crate::settings::{Covers, Settings};
-use crate::wrapper::Status;
+use crate::settings::{Convert, Covers, Settings};
+use crate::hiro::Status;
 
-/// How many downloads run at once.
-const MAX_RUNNING: usize = 3;
+/// How many downloads run at once, with parallel downloads on.
+pub const MAX_RUNNING: usize = 3;
+/// How long after Apple last limited requests downloads stay one at a time.
+const RELAX: Duration = Duration::from_secs(5 * 60);
+/// How many results are checked for Atmos by themselves.
+const CHECKED_RESULTS: usize = 25;
+/// Queuing this many downloads at once is a big batch, worth a warning.
+pub const BIG_BATCH: usize = 10;
 /// How long to wait before trying a failed download again, and how many times.
 const RETRY_WAITS: [Duration; RETRIES as usize] = [Duration::from_secs(10), Duration::from_secs(30)];
 pub const RETRIES: u32 = 2;
@@ -51,11 +61,12 @@ impl Choice {
         }
     }
 
-    fn formats(self) -> &'static [Format] {
+    /// `stereo` is what stands in for lossless: Lossless itself, or AAC.
+    fn formats(self, stereo: Format) -> Vec<Format> {
         match self {
-            Choice::Lossless => &[Format::Lossless],
-            Choice::Atmos => &[Format::Atmos],
-            Choice::Both => &[Format::Lossless, Format::Atmos],
+            Choice::Lossless => vec![stereo],
+            Choice::Atmos => vec![Format::Atmos],
+            Choice::Both => vec![stereo, Format::Atmos],
         }
     }
 }
@@ -69,16 +80,29 @@ pub enum Action {
     FetchTitles(Vec<Link>),
     /// List the songs on an album.
     Songs { request: usize, album_id: String, storefront: String },
+    /// List the songs of a playlist.
+    Playlist { request: usize, url: String },
+    /// Find the albums of these songs, given as name and artist.
+    FindAlbums { request: usize, songs: Vec<(String, String)>, storefront: String },
+    /// Stop finding them.
+    CancelAlbums,
     /// Cancel the running jobs with these ids.
     CancelDownloads(Vec<usize>),
     /// The folders are for lossless and Atmos, if they were edited.
     SaveSettings { folders: Option<[String; 2]>, settings: Settings },
-    RestartWrapper,
+    /// See whether Hiro can be run now.
+    CheckHiro,
     SignIn { user: String, password: Secret },
     SubmitCode(String),
     CancelSignIn,
     /// Read a list of links from this file.
     Import(String),
+    /// Look for damaged files in the music folders, after saving these folders if they changed.
+    /// `again` includes files that didn't change since they were checked.
+    CheckFiles { again: bool, folders: Option<[String; 2]> },
+    StopCheck,
+    /// Find damaged songs on Apple Music, to download them again.
+    Redownload { albums: Vec<redownload::Album>, storefront: String },
 }
 
 /// Something that happened in the background.
@@ -91,25 +115,88 @@ pub enum Update {
         errors: Vec<String>,
     },
     Songs { request: usize, songs: Result<Vec<Track>, String> },
+    /// A playlist's name and songs.
+    Playlist { request: usize, result: Result<(String, Vec<playlist::Song>), String> },
+    /// How many songs' albums were looked for so far.
+    FindingAlbums { request: usize, done: usize },
+    /// The albums of a playlist's songs, the songs whose album wasn't found, and what went wrong.
+    Albums { request: usize, albums: Vec<Item>, missing: Vec<String>, errors: Vec<String> },
     /// Names for pasted links, with their URLs.
     Titles(Vec<(String, String)>),
     Download { id: usize, event: download::Event },
     SignIn(login::Event),
-    /// The country of the signed in account.
-    Region(String),
     /// How many songs were found so far by the library scan.
     Indexing(usize),
     /// The scan finished. Files it couldn't read are listed.
     Library { library: Arc<Library>, problems: Vec<String> },
     /// The links in a list file, and the lines that weren't links.
     Imported(Result<(Vec<Link>, Vec<String>), String>),
-    /// Which songs of an album have Atmos.
-    Atmos { album_id: u64, result: Result<Vec<formats::Track>, String> },
+    /// Which songs of an album have Atmos, and their resolutions.
+    Formats { album_id: u64, result: Result<Vec<formats::Track>, String> },
+    FileCheck(check::Progress),
+    /// The check for damaged files ended or was stopped.
+    FileCheckEnded(Result<(), String>),
+    /// Downloads that replace damaged files, and the songs that can't be got again.
+    Redownload { plans: Vec<redownload::Plan>, problems: Vec<String> },
+    /// Damaged files left set aside by downloads that never ended.
+    Leftovers(Vec<String>),
 }
 
-/// What is known about an album's Atmos versions.
+/// The check for damaged files.
+#[derive(Debug, Default)]
+pub struct FileCheck {
+    /// How many files are done, of how many, while it runs.
+    pub running: Option<(usize, usize)>,
+    pub stopping: bool,
+    /// How many files in the music folders were ever checked.
+    pub checked: usize,
+    /// Sorted by path.
+    pub damaged: Vec<Damaged>,
+    pub selected: usize,
+    pub error: String,
+    /// A program it needs that isn't installed.
+    pub missing_tool: Option<&'static str>,
+    /// New files that replaced damaged ones, to check once nothing else is being checked.
+    pub verify: Vec<PathBuf>,
+}
+
+impl FileCheck {
+    /// Take in the result of one file, which replaces what was known about it.
+    fn add(&mut self, path: PathBuf, problem: Option<Problem>) {
+        match (self.damaged.binary_search_by(|d| d.path.cmp(&path)), problem) {
+            (Ok(at), Some(problem)) => self.damaged[at].problem = problem,
+            (Ok(at), None) => {
+                self.damaged.remove(at);
+                if at < self.selected || self.selected == self.damaged.len() {
+                    self.selected = self.selected.saturating_sub(1);
+                }
+            }
+            (Err(at), Some(problem)) => {
+                // The highlight stays on its file, unless it's still at the top.
+                if at <= self.selected && self.selected > 0 {
+                    self.selected += 1;
+                }
+                self.damaged.insert(at, Damaged { path, problem });
+            }
+            (Err(_), None) => {}
+        }
+    }
+
+    pub fn is_damaged(&self, path: &Path) -> bool {
+        self.damaged.binary_search_by(|d| d.path.as_path().cmp(path)).is_ok()
+    }
+
+    /// What was saved about the music folders.
+    pub fn set_known(&mut self, checked: usize, damaged: Vec<Damaged>) {
+        self.checked = checked;
+        self.damaged = damaged;
+        self.selected = self.selected.min(self.damaged.len().saturating_sub(1));
+    }
+}
+
+/// What is known about the formats of an album's songs.
 #[derive(Debug, Clone, PartialEq)]
-pub enum AtmosCheck {
+pub enum FormatCheck {
     Checking,
     Known(Vec<formats::Track>),
     Failed,
@@ -154,7 +241,13 @@ pub enum Window {
     Import,
     /// Asks what to get of an artist.
     Discography,
+    /// Explains that few players can play Atmos, after getting only Atmos.
+    AtmosOnly,
+    /// Suggests downloading one at a time, after queuing a lot at once.
+    BigBatch,
     Logs,
+    /// The damaged files that were found, and how looking for more is going.
+    Damaged,
     SignIn,
 }
 
@@ -167,11 +260,27 @@ pub enum Stage {
     Done,
 }
 
+/// A field of the sign-in form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Field {
+    User,
+    Password,
+}
+
+impl Field {
+    fn other(self) -> Self {
+        match self {
+            Field::User => Field::Password,
+            Field::Password => Field::User,
+        }
+    }
+}
+
 pub struct SignIn {
     pub stage: Stage,
     pub user: String,
     pub password: Secret,
-    pub on_password: bool,
+    pub field: Field,
     pub code: String,
     pub error: String,
 }
@@ -182,7 +291,7 @@ impl SignIn {
             stage: Stage::Form,
             user: String::new(),
             password: Secret::default(),
-            on_password: false,
+            field: Field::User,
             code: String::new(),
             error: String::new(),
         }
@@ -203,7 +312,7 @@ impl SignIn {
     fn insert(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         match self.stage {
-            Stage::Form if self.on_password => self.password.push_str(&text),
+            Stage::Form if self.field == Field::Password => self.password.push_str(&text),
             Stage::Form => self.user.push_str(text.trim()),
             Stage::Code(_) => {
                 self.code.extend(text.chars().filter(char::is_ascii_digit));
@@ -215,7 +324,7 @@ impl SignIn {
 
     fn backspace(&mut self) {
         match self.stage {
-            Stage::Form if self.on_password => self.password.pop(),
+            Stage::Form if self.field == Field::Password => self.password.pop(),
             Stage::Form => drop(self.user.pop()),
             Stage::Code(_) => drop(self.code.pop()),
             _ => {}
@@ -224,8 +333,8 @@ impl SignIn {
 
     fn enter(&mut self) -> Option<Action> {
         match self.stage {
-            Stage::Form if !self.on_password && self.password.as_str().is_empty() => {
-                self.on_password = true;
+            Stage::Form if self.field == Field::User && self.password.as_str().is_empty() => {
+                self.field = Field::Password;
                 None
             }
             Stage::Form => {
@@ -247,7 +356,7 @@ impl SignIn {
     }
 }
 
-/// Choosing songs from an album.
+/// Choosing songs from an album or a playlist.
 pub struct SongPicker {
     pub album: Item,
     link: Link,
@@ -258,9 +367,15 @@ pub struct SongPicker {
     pub selected: usize,
     pub loading: bool,
     pub problem: String,
+    /// How many of how many songs' albums were looked for, while that's going on.
+    pub finding: Option<(usize, usize)>,
 }
 
 impl SongPicker {
+    pub fn is_playlist(&self) -> bool {
+        self.link.kind == "playlist"
+    }
+
     pub fn ticked_count(&self) -> usize {
         self.ticked.iter().filter(|t| **t).count()
     }
@@ -281,9 +396,23 @@ pub struct SettingsForm {
     pub folders: [String; 2],
     pub confirm_paste: bool,
     pub covers: Covers,
-    /// The folders, then the toggle, then the covers.
+    pub parallel: bool,
+    pub convert: Convert,
+    pub keep_original: bool,
+    /// The folders, then checking files, the toggle, the covers, parallel downloads, what to convert to and
+    /// keeping originals.
     pub focus: usize,
     pub error: String,
+}
+
+impl SettingsForm {
+    pub const CHECK_FILES: usize = 2;
+    pub const CONFIRM_PASTE: usize = 3;
+    pub const COVERS: usize = 4;
+    pub const PARALLEL: usize = 5;
+    pub const CONVERT: usize = 6;
+    pub const KEEP_ORIGINAL: usize = 7;
+    const FIELDS: usize = 8;
 }
 
 /// Which download a row is about: its link and any songs picked from it.
@@ -327,15 +456,44 @@ impl Row<'_> {
         if self.jobs.is_empty() && self.records.iter().any(|r| r.state.is_problem()) {
             parts.push(Part::Reason);
         }
-        for job in self.jobs.iter().filter(|j| j.state.is_running()) {
-            let listed = job.progress.songs.len();
+        // Every format that is still to come, with the songs of running ones under it.
+        for job in &self.jobs {
             parts.push(Part::Heading(job.format));
+            if !job.state.is_running() {
+                continue;
+            }
+            let listed = job.progress.songs.len();
             parts.extend((0..listed).map(|song| Part::Song(job.format, song)));
             if job.progress.total > listed {
                 parts.push(Part::Left(job.format));
             }
         }
         parts
+    }
+
+    /// The lines drawn in front of a part to show where it is in the tree: under the download,
+    /// and for songs, under their format.
+    pub fn branches(&self, part: Part) -> String {
+        let parts = self.parts();
+        let Some(at) = parts.iter().position(|p| *p == part) else { return String::new() };
+        let format_of = |part: &Part| match part {
+            Part::Heading(f) | Part::Song(f, _) | Part::Left(f) => Some(*f),
+            Part::Download | Part::Reason => None,
+        };
+        let is_last_heading = |format: Format| {
+            let heading = parts.iter().position(|p| *p == Part::Heading(format));
+            !parts.iter().skip(heading.map_or(0, |h| h + 1)).any(|p| matches!(p, Part::Heading(_)))
+        };
+        match part {
+            Part::Download => String::new(),
+            Part::Reason => "└─ ".to_string(),
+            Part::Heading(format) => (if is_last_heading(format) { "└─ " } else { "├─ " }).to_string(),
+            Part::Song(format, _) | Part::Left(format) => {
+                let trunk = if is_last_heading(format) { "   " } else { "│  " };
+                let is_last = parts.get(at + 1).is_none_or(|next| format_of(next) != Some(format) || *next == Part::Heading(format));
+                format!("{trunk}{}", if is_last { "└─ " } else { "├─ " })
+            }
+        }
     }
 
     pub fn key(&self) -> Key {
@@ -404,21 +562,30 @@ pub struct App {
     pub import_error: String,
     pub discography: Discography,
     /// By album id.
-    pub atmos: HashMap<u64, AtmosCheck>,
+    pub checks: HashMap<u64, FormatCheck>,
     /// What Ctrl+T would also get in Atmos: titles, links and picked songs.
     atmos_offer: Vec<(String, String, Vec<String>)>,
-    /// How many jobs may run at once.
-    limit: usize,
+    /// What the Atmos-only window would also get in lossless.
+    pub lossless_offer: Vec<(String, String, Vec<String>)>,
+    /// The Atmos-only window is shown once a session.
+    atmos_only_shown: bool,
+    /// How many downloads the last big batch added, once its window was shown this session.
+    pub big_batch: Option<usize>,
+    /// The first job added from the pasted links being asked about.
+    pasted_start: usize,
+    /// When Apple last limited requests, after which downloads go one at a time for a while.
+    throttled_at: Option<Instant>,
     /// Downloads finished and added since the queue was last empty.
     pub batch: (usize, usize),
-    pub wrapper: Status,
-    /// Set when the wrapper is slow to start.
-    pub wrapper_note: Option<String>,
+    /// Whether Hiro can be run.
+    pub hiro: Status,
     pub confirm_quit: bool,
     pub errors: VecDeque<String>,
     pub error_count: usize,
     pub output: VecDeque<String>,
-    pub wrapper_log: VecDeque<String>,
+    /// What Hiro said while signing in.
+    pub hiro_log: VecDeque<String>,
+    pub file_check: FileCheck,
 }
 
 impl App {
@@ -453,17 +620,21 @@ impl App {
             import_path: String::new(),
             import_error: String::new(),
             discography: Discography::default(),
-            atmos: HashMap::new(),
+            checks: HashMap::new(),
             atmos_offer: Vec::new(),
-            limit: MAX_RUNNING,
+            lossless_offer: Vec::new(),
+            atmos_only_shown: false,
+            big_batch: None,
+            pasted_start: 0,
+            throttled_at: None,
             batch: (0, 0),
-            wrapper: Status::Starting,
-            wrapper_note: None,
+            hiro: Status::Starting,
             confirm_quit: false,
             errors: VecDeque::new(),
             error_count: 0,
             output: VecDeque::new(),
-            wrapper_log: VecDeque::new(),
+            hiro_log: VecDeque::new(),
+            file_check: FileCheck::default(),
         }
     }
 
@@ -492,6 +663,17 @@ impl App {
                 self.discography_key(key);
                 return None;
             }
+            Some(Window::AtmosOnly) if !ctrl => return self.atmos_only_key(key),
+            Some(Window::BigBatch) if !ctrl => return self.big_batch_key(key),
+            Some(Window::Damaged) if !ctrl && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) => {
+                return match key.code {
+                    KeyCode::Char('s' | 'S') => self.check_files(false),
+                    KeyCode::Char('r' | 'R') if self.file_check.running.is_none() => self.check_files(true),
+                    KeyCode::Enter => self.redownload(false),
+                    KeyCode::Char('a' | 'A') => self.redownload(true),
+                    _ => None,
+                };
+            }
             Some(Window::Results) if !ctrl && key.code == KeyCode::Char(' ') => {
                 self.toggle_mark();
                 return None;
@@ -510,12 +692,14 @@ impl App {
                 self.open(Window::Import);
             }
             KeyCode::Char('t') if ctrl => self.add_atmos(),
+            KeyCode::Char('w') if ctrl => return self.find_albums(),
             KeyCode::Char('x') if ctrl => return self.cancel_download(),
             KeyCode::Char('s') if ctrl => self.open_sign_in(),
             KeyCode::Char('p') if ctrl => self.open_settings(),
             KeyCode::Char('d') if ctrl => self.toggle_details(),
             KeyCode::Char('r') if ctrl => return self.retry(),
             KeyCode::Char('l') if ctrl => self.toggle(Window::Logs),
+            KeyCode::Char('e') if ctrl => self.toggle(Window::Damaged),
             KeyCode::Char('u') if ctrl => self.set_input(""),
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.insert(&c.to_string());
@@ -545,7 +729,14 @@ impl App {
             KeyCode::PageDown => self.move_by(10),
             KeyCode::Tab => self.choose(self.choice.next()),
             KeyCode::Enter => return self.enter(),
-            KeyCode::Esc => self.back(),
+            KeyCode::Esc => {
+                let was_finding = self.window() == Some(Window::Songs)
+                    && self.picker.as_ref().is_some_and(|p| p.finding.is_some());
+                self.back();
+                if was_finding {
+                    return Some(Action::CancelAlbums);
+                }
+            }
             _ => {}
         }
         None
@@ -639,8 +830,8 @@ impl App {
         match key.code {
             KeyCode::Char(c) if !has_modifier => self.sign_in.insert(&c.to_string()),
             KeyCode::Backspace => self.sign_in.backspace(),
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                self.sign_in.on_password = !self.sign_in.on_password;
+            KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
+                self.sign_in.field = self.sign_in.field.other();
             }
             KeyCode::Enter if self.sign_in.stage == Stage::Done => return self.close_sign_in(),
             KeyCode::Enter => return self.sign_in.enter(),
@@ -671,6 +862,9 @@ impl App {
             folders: self.folders.clone(),
             confirm_paste: self.settings.confirm_paste,
             covers: self.settings.covers,
+            parallel: self.settings.parallel,
+            convert: self.settings.convert,
+            keep_original: self.settings.keep_original,
             focus: 0,
             error: String::new(),
         });
@@ -680,16 +874,35 @@ impl App {
     fn settings_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let form = self.form.as_mut()?;
-        let folder_count = form.folders.len();
-        let fields = folder_count + 2;
+        let fields = SettingsForm::FIELDS;
+        let changes = matches!(key.code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right);
         match key.code {
             KeyCode::Esc => self.close_settings(),
             KeyCode::Char('p') if ctrl => self.close_settings(),
-            KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % fields,
-            KeyCode::BackTab | KeyCode::Up => form.focus = (form.focus + fields - 1) % fields,
+            KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
+                let step = if matches!(key.code, KeyCode::Tab | KeyCode::Down) { 1 } else { fields - 1 };
+                form.focus = (form.focus + step) % fields;
+                // Keeping originals only shows when converting.
+                if form.focus == SettingsForm::KEEP_ORIGINAL && form.convert.extension().is_none() {
+                    form.focus = (form.focus + step) % fields;
+                }
+            }
+            KeyCode::Enter if form.focus == SettingsForm::CHECK_FILES => {
+                let action = self.check_files(false);
+                if matches!(action, Some(Action::CheckFiles { .. })) {
+                    self.open(Window::Damaged);
+                }
+                return action;
+            }
             KeyCode::Enter => {
-                let settings =
-                    Settings { confirm_paste: form.confirm_paste, covers: form.covers, ..self.settings };
+                let settings = Settings {
+                    confirm_paste: form.confirm_paste,
+                    covers: form.covers,
+                    parallel: form.parallel,
+                    convert: form.convert,
+                    keep_original: form.keep_original,
+                    ..self.settings
+                };
                 // Unchanged folders may be written in ways that are fine but that we'd reject.
                 let folders = (form.folders != self.folders).then(|| form.folders.clone());
                 return Some(Action::SaveSettings { folders, settings });
@@ -701,16 +914,117 @@ impl App {
                     KeyCode::Backspace => drop(folder.pop()),
                     _ => {}
                 },
-                None if form.focus == folder_count && key.code == KeyCode::Char(' ') => {
+                None if form.focus == SettingsForm::CONFIRM_PASTE && key.code == KeyCode::Char(' ') => {
                     form.confirm_paste ^= true;
                 }
-                None if matches!(key.code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) => {
-                    form.covers = form.covers.next();
+                None if form.focus == SettingsForm::COVERS && changes => form.covers = form.covers.next(),
+                None if form.focus == SettingsForm::PARALLEL && key.code == KeyCode::Char(' ') => {
+                    form.parallel ^= true;
+                }
+                None if form.focus == SettingsForm::CONVERT && changes => {
+                    form.convert = form.convert.step(key.code != KeyCode::Left);
+                }
+                None if form.focus == SettingsForm::KEEP_ORIGINAL && key.code == KeyCode::Char(' ') => {
+                    form.keep_original ^= true;
                 }
                 None => {}
             },
         }
         None
+    }
+
+    /// Start looking for damaged files, or stop when that is going on already.
+    fn check_files(&mut self, again: bool) -> Option<Action> {
+        let check = &mut self.file_check;
+        check.error.clear();
+        if check.running.is_some() {
+            check.stopping = true;
+            return Some(Action::StopCheck);
+        }
+        if check.missing_tool.is_some() {
+            return None;
+        }
+        // The folders as they are on the screen.
+        let folders = self.form.as_ref().map(|form| form.folders.clone()).filter(|new| *new != self.folders);
+        Some(Action::CheckFiles { again, folders })
+    }
+
+    /// Download the highlighted damaged file again, or all of them. Their songs are looked up
+    /// first, as only the album is known.
+    fn redownload(&mut self, all: bool) -> Option<Action> {
+        let (damaged, selected) = (&self.file_check.damaged, self.file_check.selected);
+        let chosen: &[Damaged] = if all { damaged } else { damaged.get(selected..=selected).unwrap_or_default() };
+        let files: Vec<PathBuf> =
+            chosen.iter().map(|file| file.path.clone()).filter(|path| !self.is_redownloading(path)).collect();
+        if files.is_empty() {
+            if !damaged.is_empty() {
+                self.notice = "Already being downloaded again".to_string();
+            }
+            return None;
+        }
+        let (albums, problems) = redownload::albums(&files, &self.library);
+        let skipped = problems.len();
+        for problem in problems {
+            self.add_error(format!("Can't download again: {problem}"));
+        }
+        if albums.is_empty() {
+            self.notice = match skipped {
+                1 => "rs-rip doesn't know which album that song is from. Ctrl+L explains".to_string(),
+                _ => "rs-rip doesn't know which albums those songs are from. Ctrl+L explains".to_string(),
+            };
+            return None;
+        }
+        let songs: usize = albums.iter().map(|album| album.songs.len()).sum();
+        let plural = if songs == 1 { "" } else { "s" };
+        self.notice = format!("Looking up {songs} damaged song{plural} on Apple Music…");
+        Some(Action::Redownload { albums, storefront: self.storefront.clone() })
+    }
+
+    /// Whether a download that hasn't finished will replace this file.
+    pub fn is_redownloading(&self, path: &Path) -> bool {
+        self.jobs.iter().any(|job| job.state.is_pending() && job.replacing.iter().any(|p| p == path))
+    }
+
+    /// Queue the downloads that replace damaged files.
+    fn queue_redownloads(&mut self, plans: Vec<redownload::Plan>, problems: Vec<String>) {
+        let skipped = problems.len();
+        for problem in problems {
+            self.add_error(format!("Can't download again: {problem}"));
+        }
+        let mut added = 0;
+        for plan in plans {
+            // A file may have been queued meanwhile.
+            let files: Vec<PathBuf> = plan.files.into_iter().filter(|path| !self.is_redownloading(path)).collect();
+            if !files.is_empty() && self.add_job(&plan.title, &plan.url, &plan.picked, plan.format) {
+                self.jobs.last_mut().expect("just added").replacing = files;
+                added += 1;
+            }
+        }
+        let plural = if added == 1 { "" } else { "s" };
+        self.notice = match (added, skipped) {
+            (0, 0) => "Already being downloaded again".to_string(),
+            (0, _) => "None of those songs were found on Apple Music. Ctrl+L explains".to_string(),
+            (_, 0) => format!("Added {added} download{plural}. Each damaged file goes once its new one is saved"),
+            (_, _) => format!("Added {added} download{plural}. {skipped} couldn't be found, Ctrl+L explains"),
+        };
+    }
+
+    /// How saving the folders for a check went, and what they are now. Returns whether to go on.
+    pub fn check_folders_saved(&mut self, result: Result<(), String>, folders: [String; 2]) -> bool {
+        self.folders = folders;
+        let Some(form) = &mut self.form else { return result.is_ok() };
+        match result {
+            Ok(()) => {
+                form.folders = self.folders.clone();
+                form.error.clear();
+                true
+            }
+            Err(e) => {
+                form.error = e;
+                self.windows.retain(|w| *w != Window::Damaged);
+                false
+            }
+        }
     }
 
     fn close_settings(&mut self) {
@@ -760,6 +1074,11 @@ impl App {
             let added = self.add_jobs(&title, &link, &[]);
             self.notice = added_notice(added);
         }
+        // Once every link was answered, so it doesn't come between the questions.
+        if self.pasted.is_empty() {
+            self.warn_atmos_only(self.pasted_start);
+            self.warn_big_batch(self.pasted_start);
+        }
     }
 
     fn open_album(&mut self, album: Item) -> Option<Action> {
@@ -786,9 +1105,53 @@ impl App {
             selected: 0,
             loading: true,
             problem: String::new(),
+            finding: None,
         });
         self.open(Window::Songs);
         Some(action)
+    }
+
+    /// List a playlist's songs to choose from.
+    fn open_playlist(&mut self, link: Link) -> Option<Action> {
+        self.notice.clear();
+        self.request += 1;
+        let action = Action::Playlist { request: self.request, url: link.url.clone() };
+        let name = untitled(&link);
+        let playlist = Item { kind: Kind::Album, title: name.clone(), name, url: link.url.clone(), ..Item::default() };
+        self.picker = Some(SongPicker {
+            album: playlist,
+            link,
+            songs: Vec::new(),
+            ticked: Vec::new(),
+            have: Vec::new(),
+            selected: 0,
+            loading: true,
+            problem: String::new(),
+            finding: None,
+        });
+        self.open(Window::Songs);
+        Some(action)
+    }
+
+    /// Get the whole albums of the ticked songs of a playlist, once they are found.
+    fn find_albums(&mut self) -> Option<Action> {
+        let picker = self.picker.as_mut().filter(|_| self.windows.last() == Some(&Window::Songs))?;
+        if !picker.is_playlist() {
+            self.notice = "Ctrl+W gets the albums of songs in a playlist".to_string();
+            return None;
+        }
+        if picker.loading || picker.finding.is_some() {
+            return None;
+        }
+        let ticked = picker.songs.iter().zip(&picker.ticked).filter(|(_, ticked)| **ticked);
+        let songs: Vec<(String, String)> = ticked.map(|(song, _)| (song.name.clone(), song.artist.clone())).collect();
+        if songs.is_empty() {
+            picker.problem = "Tick the songs whose albums you want".to_string();
+            return None;
+        }
+        picker.finding = Some((0, songs.len()));
+        self.request += 1;
+        Some(Action::FindAlbums { request: self.request, songs, storefront: self.storefront.clone() })
     }
 
     fn tick_songs(&mut self, key: KeyCode) {
@@ -817,7 +1180,7 @@ impl App {
     /// Tick the songs that aren't in the library in the chosen formats.
     fn tick_missing(&mut self) {
         let Some(picker) = &mut self.picker else { return };
-        let formats = self.choice.formats();
+        let formats = self.choice.formats(self.settings.stereo_format());
         picker.ticked = picker.have.iter().map(|have| !formats.iter().all(|f| have.has(*f))).collect();
         let notes = ["You have all of these already", "Songs you already have aren't ticked"];
         if notes.iter().any(|note| picker.problem.starts_with(note)) {
@@ -832,11 +1195,16 @@ impl App {
 
     /// Queue the ticked songs.
     fn queue_picked(&mut self) {
+        let start = self.jobs.len();
+        if self.picker.as_ref().is_some_and(|p| p.finding.is_some()) {
+            return;
+        }
         let Some(picker) = self.picker.take() else { return };
         // While loading, or when that failed, nothing is ticked and the whole album is meant.
         let added = if picker.is_whole_album() {
             self.add_jobs(&picker.album.name, &picker.link, &[])
         } else {
+            // For a playlist, these are the songs' places in it.
             let ticked = picker.songs.iter().zip(&picker.ticked).filter(|(_, ticked)| **ticked);
             let ids: Vec<String> = ticked.map(|(song, _)| song.id.clone()).collect();
             if ids.is_empty() {
@@ -870,6 +1238,8 @@ impl App {
         };
         let missing = usize::from(!with.is_empty() && !with.contains(&true));
         self.note_atmos(offers, missing);
+        self.warn_atmos_only(start);
+        self.warn_big_batch(start);
     }
 
     /// Show the highlighted download, or else the last one from this session.
@@ -896,7 +1266,7 @@ impl App {
     /// The newest job in each format of the download shown in the details window.
     pub fn detailed_jobs(&self) -> Vec<&Job> {
         let Some((url, picked)) = &self.details else { return Vec::new() };
-        [Format::Lossless, Format::Atmos, Format::Video]
+        [Format::Lossless, Format::Aac, Format::Atmos, Format::Video]
             .into_iter()
             .filter_map(|format| {
                 let is_wanted = |j: &&Job| j.format == format && j.url == *url && j.picked == *picked;
@@ -946,6 +1316,9 @@ impl App {
                 self.details_selected = Some(moved(current, count));
             }
             Some(Window::Downloads) => self.move_in_list(by),
+            Some(Window::Damaged) => {
+                self.file_check.selected = moved(self.file_check.selected, self.file_check.damaged.len());
+            }
             Some(_) => {}
             None if by > 0 => self.open_downloads(),
             None => {}
@@ -1033,6 +1406,16 @@ impl App {
         }
     }
 
+    /// Whether a song from the library has a damaged file, in any format.
+    pub fn is_damaged(&self, item: &Item) -> bool {
+        item.kind == Kind::LibrarySong
+            && !self.file_check.damaged.is_empty()
+            && self
+                .library
+                .songs_called(&item.artist, &item.title)
+                .any(|song| song.album == item.album && self.file_check.is_damaged(&song.path))
+    }
+
     /// Matches from the library, to list before Apple's results.
     fn library_items(&self, text: &str) -> Vec<Item> {
         let (albums, songs) = self.library.search(text);
@@ -1062,6 +1445,7 @@ impl App {
             detail: format!("{} · {}", song.artist, song.album),
             title: song.title.clone(),
             artist: song.artist.clone(),
+            album: song.album.clone(),
             album_id: song.album_id,
             file: song.path.display().to_string(),
             ..Item::default()
@@ -1187,7 +1571,7 @@ impl App {
         None
     }
 
-    fn search(&mut self, text: String) -> Action {
+    pub fn search(&mut self, text: String) -> Action {
         self.submitted = text.clone();
         self.set_input(&text);
         self.previous = None;
@@ -1224,6 +1608,14 @@ impl App {
                 return None;
             }
         };
+        if let [playlist] = &links[..]
+            && playlist.kind == "playlist"
+        {
+            let playlist = playlist.clone();
+            self.set_input("");
+            self.submitted.clear();
+            return self.open_playlist(playlist);
+        }
         if let [artist] = &links[..]
             && artist.kind == "artist"
         {
@@ -1246,15 +1638,21 @@ impl App {
     /// Download these, or ask first if the settings say so.
     fn queue_links(&mut self, links: Vec<Link>) -> Option<Action> {
         if self.settings.confirm_paste {
+            if self.pasted.is_empty() {
+                self.pasted_start = self.jobs.len();
+            }
             self.pasted.extend(links.iter().map(|link| Pasted { link: link.clone(), title: None }));
             self.open(Window::Confirm);
             return Some(Action::FetchTitles(links));
         }
+        let start = self.jobs.len();
         let mut added = 0;
         for link in &links {
             added += self.add_jobs(&untitled(link), link, &[]);
         }
         self.notice = added_notice(added);
+        self.warn_atmos_only(start);
+        self.warn_big_batch(start);
         (added > 0).then_some(Action::FetchTitles(links))
     }
 
@@ -1395,20 +1793,57 @@ impl App {
             _ => return None,
         };
         let url = url.split('?').next()?.to_string();
-        (album_id != 0 && !self.atmos.contains_key(&album_id)).then_some((album_id, url))
+        (album_id != 0 && !self.checks.contains_key(&album_id)).then_some((album_id, url))
+    }
+
+    /// The album of the first song or album result that wasn't checked yet, to check in the
+    /// background when nothing else is wanted.
+    pub fn next_unchecked(&self) -> Option<(u64, String)> {
+        if !self.windows.contains(&Window::Results) {
+            return None;
+        }
+        let items = self.results.items.iter().take(CHECKED_RESULTS);
+        let item = items
+            .filter(|item| matches!(item.kind, Kind::Song | Kind::Album) && item.album_id != 0)
+            .find(|item| !self.checks.contains_key(&item.album_id))?;
+        Some((item.album_id, item.url.split('?').next()?.to_string()))
     }
 
     /// Whether a song has an Atmos version, if known.
     pub fn song_atmos(&self, album_id: u64, title: &str) -> Option<bool> {
-        let Some(AtmosCheck::Known(tracks)) = self.atmos.get(&album_id) else { return None };
+        let Some(FormatCheck::Known(tracks)) = self.checks.get(&album_id) else { return None };
         let title = library::plain(title);
         Some(tracks.iter().any(|track| track.atmos && library::plain(&track.name) == title))
     }
 
     /// How many songs of an album have Atmos, of how many, if known.
     pub fn album_atmos(&self, album_id: u64) -> Option<(usize, usize)> {
-        let Some(AtmosCheck::Known(tracks)) = self.atmos.get(&album_id) else { return None };
+        let Some(FormatCheck::Known(tracks)) = self.checks.get(&album_id) else { return None };
         Some((tracks.iter().filter(|t| t.atmos).count(), tracks.len()))
+    }
+
+    /// A song's best lossless resolution, as in "24-bit/96 kHz", if known.
+    pub fn song_resolution(&self, album_id: u64, title: &str) -> Option<&str> {
+        let Some(FormatCheck::Known(tracks)) = self.checks.get(&album_id) else { return None };
+        let title = library::plain(title);
+        let track = tracks.iter().find(|track| library::plain(&track.name) == title)?;
+        track.resolution.as_deref()
+    }
+
+    /// The best resolution of any song on an album, if known.
+    pub fn album_resolution(&self, album_id: u64) -> Option<&str> {
+        let Some(FormatCheck::Known(tracks)) = self.checks.get(&album_id) else { return None };
+        let resolutions = tracks.iter().filter_map(|t| t.resolution.as_deref());
+        resolutions.reduce(formats::best_resolution)
+    }
+
+    /// An item's best resolution, if known.
+    pub fn item_resolution(&self, item: &Item) -> Option<&str> {
+        match item.kind {
+            Kind::Song => self.song_resolution(item.album_id, &item.title),
+            Kind::Album => self.album_resolution(item.album_id),
+            _ => None,
+        }
     }
 
     /// Whether an item has Atmos, if known.
@@ -1432,6 +1867,66 @@ impl App {
         }
     }
 
+    /// The first time only Atmos is queued, explain that few players can play it, and offer to
+    /// get the same in lossless. `start` is where the new jobs begin.
+    fn warn_atmos_only(&mut self, start: usize) {
+        if self.choice != Choice::Atmos || self.settings.hide_atmos_warning || self.atmos_only_shown {
+            return;
+        }
+        let new = self.jobs.get(start..).unwrap_or_default().iter().filter(|j| j.format == Format::Atmos);
+        self.lossless_offer = new.map(|j| (j.title.clone(), j.url.clone(), j.picked.clone())).collect();
+        if !self.lossless_offer.is_empty() {
+            self.atmos_only_shown = true;
+            self.open(Window::AtmosOnly);
+        }
+    }
+
+    /// Once a session, when one action queues a lot with parallel downloads on, suggest
+    /// turning them off, as Apple is then more likely to limit requests.
+    fn warn_big_batch(&mut self, start: usize) {
+        let added = self.jobs.len().saturating_sub(start);
+        if added < BIG_BATCH || !self.settings.parallel || self.big_batch.is_some() {
+            return;
+        }
+        self.big_batch = Some(added);
+        self.open(Window::BigBatch);
+    }
+
+    fn big_batch_key(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
+            KeyCode::Char('o' | 'O') => {
+                self.windows.retain(|w| *w != Window::BigBatch);
+                self.settings.parallel = false;
+                self.notice = "Downloading one at a time".to_string();
+                return Some(Action::SaveSettings { folders: None, settings: self.settings });
+            }
+            KeyCode::Enter | KeyCode::Esc => self.windows.retain(|w| *w != Window::BigBatch),
+            _ => {}
+        }
+        None
+    }
+
+    fn atmos_only_key(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
+            KeyCode::Char('l' | 'L') => {
+                let offers = std::mem::take(&mut self.lossless_offer);
+                let stereo = self.settings.stereo_format();
+                let added = offers.iter().filter(|(title, url, picked)| self.add_job(title, url, picked, stereo));
+                let added = added.count();
+                self.windows.retain(|w| *w != Window::AtmosOnly);
+                self.notice = added_notice(added);
+            }
+            KeyCode::Char('n' | 'N') => {
+                self.windows.retain(|w| *w != Window::AtmosOnly);
+                self.settings.hide_atmos_warning = true;
+                return Some(Action::SaveSettings { folders: None, settings: self.settings });
+            }
+            KeyCode::Enter | KeyCode::Esc => self.windows.retain(|w| *w != Window::AtmosOnly),
+            _ => {}
+        }
+        None
+    }
+
     /// Get what was just queued in Atmos too.
     fn add_atmos(&mut self) {
         let offers = std::mem::take(&mut self.atmos_offer);
@@ -1444,6 +1939,7 @@ impl App {
     }
 
     fn queue_items(&mut self, items: Vec<Item>) {
+        let start = self.jobs.len();
         let mut added = 0;
         let mut offers = Vec::new();
         let mut missing = 0;
@@ -1462,13 +1958,15 @@ impl App {
         }
         self.notice = added_notice(added);
         self.note_atmos(offers, missing);
+        self.warn_atmos_only(start);
+        self.warn_big_batch(start);
     }
 
     /// Add a job per chosen format, skipping ones already waiting or running.
     fn add_jobs(&mut self, title: &str, link: &Link, picked: &[String]) -> usize {
-        let formats: &[Format] =
-            if link.kind == "music-video" { &[Format::Video] } else { self.choice.formats() };
-        formats.iter().filter(|format| self.add_job(title, &link.url, picked, **format)).count()
+        let formats =
+            if link.kind == "music-video" { vec![Format::Video] } else { self.choice.formats(self.settings.stereo_format()) };
+        formats.into_iter().filter(|format| self.add_job(title, &link.url, picked, *format)).count()
     }
 
     fn add_job(&mut self, title: &str, url: &str, picked: &[String], format: Format) -> bool {
@@ -1490,6 +1988,7 @@ impl App {
             progress: Progress::default(),
             attempt: 0,
             retry: None,
+            replacing: Vec::new(),
         });
         if !self.signed_in && !self.sign_in.is_active() {
             self.open(Window::SignIn);
@@ -1523,7 +2022,7 @@ impl App {
                 (job.attempt, job.retry) = (0, None);
             }
         }
-        matches!(self.wrapper, Status::Failed(_)).then_some(Action::RestartWrapper)
+        matches!(self.hiro, Status::Failed(_)).then_some(Action::CheckHiro)
     }
 
     fn back(&mut self) {
@@ -1604,6 +2103,66 @@ impl App {
                     }
                 }
             }
+            Update::Playlist { request, result } => {
+                let picker = self.picker.as_mut().filter(|_| request == self.request);
+                let Some(picker) = picker else { return };
+                picker.loading = false;
+                match result {
+                    Ok((name, songs)) => {
+                        picker.album.name = name.clone();
+                        picker.album.title = name;
+                        picker.songs = songs
+                            .into_iter()
+                            .map(|song| Track {
+                                id: song.number.to_string(),
+                                number: song.number,
+                                name: song.name,
+                                artist: song.artist,
+                                ..Track::default()
+                            })
+                            .collect();
+                        picker.have =
+                            picker.songs.iter().map(|song| self.library.song(0, &song.artist, &song.name)).collect();
+                        self.tick_missing();
+                    }
+                    Err(e) => {
+                        picker.problem = format!("{e}. Enter gets the whole playlist");
+                        self.add_error(e);
+                    }
+                }
+            }
+            Update::FindingAlbums { request, done } => {
+                if let Some(picker) = self.picker.as_mut().filter(|_| request == self.request)
+                    && let Some((_, total)) = picker.finding
+                {
+                    picker.finding = Some((done, total));
+                }
+            }
+            Update::Albums { request, albums, missing, errors } => {
+                if request != self.request || self.picker.as_ref().is_none_or(|p| p.finding.is_none()) {
+                    return;
+                }
+                for error in errors {
+                    self.add_error(error);
+                }
+                for song in &missing {
+                    push_line(&mut self.output, format!("Playlist: found no album for {song}"));
+                }
+                self.picker = None;
+                self.windows.retain(|w| *w != Window::Songs);
+                // Songs from the same album find it again.
+                let mut albums = albums;
+                let mut seen = std::collections::HashSet::new();
+                albums.retain(|album| seen.insert(album.album_id));
+                if albums.is_empty() {
+                    self.notice = "Found none of their albums (Ctrl+L)".to_string();
+                    return;
+                }
+                self.queue_items(albums);
+                if !missing.is_empty() {
+                    self.notice = format!("{}, {} songs' albums not found (Ctrl+L)", self.notice, missing.len());
+                }
+            }
             Update::Titles(titles) => {
                 for (title, url) in titles {
                     for job in self.jobs.iter_mut().filter(|j| j.url == url && j.picked.is_empty()) {
@@ -1626,11 +2185,19 @@ impl App {
                 }
                 push_line(&mut self.output, format!("[{}] {line}", id + 1));
             }
-            Update::Download { event: download::Event::Throttled, .. } => {
-                if self.limit > 1 {
-                    self.limit = 1;
-                    self.notice = "Apple is limiting requests. Downloading one at a time".to_string();
+            Update::Download { id, event: download::Event::Replaced { new, kept } } => {
+                let title = self.jobs[id].title.clone();
+                for path in kept {
+                    self.add_error(format!("{title}: not replaced, the damaged file is still there: {}", path.display()));
                 }
+                // The new files are only taken off the list once checked.
+                self.file_check.verify.extend(new);
+            }
+            Update::Download { event: download::Event::Throttled, .. } => {
+                if self.limit() > 1 {
+                    self.notice = "Apple is limiting requests. Downloading one at a time for a while".to_string();
+                }
+                self.throttled_at = Some(Instant::now());
             }
             Update::SignIn(login::Event::NeedsCode) => {
                 self.sign_in.stage = Stage::Code(Instant::now());
@@ -1641,22 +2208,43 @@ impl App {
             }
             Update::SignIn(login::Event::Finished(Err(e))) => {
                 self.sign_in.stage = Stage::Form;
-                self.sign_in.on_password = !self.sign_in.user.is_empty();
+                self.sign_in.field = if self.sign_in.user.is_empty() { Field::User } else { Field::Password };
                 self.sign_in.code.clear();
                 self.sign_in.error = e;
             }
-            Update::Region(region) => self.storefront = region,
             Update::Indexing(found) => self.indexing = Some(found),
             Update::Imported(result) => drop(self.imported(result)),
-            Update::Atmos { album_id, result } => {
+            Update::Formats { album_id, result } => {
                 let check = match result {
-                    Ok(tracks) => AtmosCheck::Known(tracks),
+                    Ok(tracks) => FormatCheck::Known(tracks),
                     Err(e) => {
                         push_line(&mut self.output, e);
-                        AtmosCheck::Failed
+                        FormatCheck::Failed
                     }
                 };
-                self.atmos.insert(album_id, check);
+                self.checks.insert(album_id, check);
+            }
+            Update::FileCheck(check::Progress::Started { known, total }) => {
+                self.file_check.running = Some((known, total));
+            }
+            Update::FileCheck(check::Progress::Checked { path, problem }) => {
+                if let Some((done, _)) = &mut self.file_check.running {
+                    *done += 1;
+                }
+                self.file_check.add(path, problem);
+            }
+            Update::FileCheckEnded(result) => {
+                self.file_check.running = None;
+                self.file_check.stopping = false;
+                if let Err(e) = result {
+                    self.file_check.error = e;
+                }
+            }
+            Update::Redownload { plans, problems } => self.queue_redownloads(plans, problems),
+            Update::Leftovers(notes) => {
+                for note in notes {
+                    self.add_error(note);
+                }
             }
             Update::Library { library, problems } => {
                 self.indexing = None;
@@ -1668,7 +2256,7 @@ impl App {
         }
     }
 
-    /// Take in how a run of amdl went. Failures that may pass are tried again after a while.
+    /// Take in how a run of Hiro went. Failures that may pass are tried again after a while.
     fn job_ended(&mut self, id: usize, state: JobState) {
         let Some(wait) = self.retry_wait(&self.jobs[id], &state) else {
             return self.set_job_state(id, state);
@@ -1698,10 +2286,10 @@ impl App {
         };
         let lower = reason.to_lowercase();
         // Only signing in again helps with these.
-        if ["sign in", "login", "token", "401", "403", "not signed"].iter().any(|t| lower.contains(t)) {
+        if ["sign in", "login", "token", "401", "403", "not signed"].iter().any(|t| crate::hiro::mentions(&lower, t)) {
             return None;
         }
-        let is_throttled = lower.contains("429") || lower.contains("too many") || self.limit == 1;
+        let is_throttled = crate::hiro::mentions(&lower, "429") || lower.contains("too many") || self.is_throttled();
         Some(if is_throttled { wait * 2 } else { wait })
     }
 
@@ -1713,7 +2301,7 @@ impl App {
         }
         if let JobState::Failed(reason) = &state {
             let error = format!("{}: {reason}", self.jobs[id].title);
-            // amdl's own message is usually the reason, and already listed.
+            // Hiro's own message is usually the reason, and already listed.
             if !self.errors.back().is_some_and(|last| same_reason(last, reason)) {
                 self.add_error(error);
             }
@@ -1739,8 +2327,8 @@ impl App {
         self.history.records.iter().filter(move |r| !pending.iter().any(|j| r.is_for(j)))
     }
 
-    pub fn set_wrapper(&mut self, status: Status) {
-        if status == self.wrapper {
+    pub fn set_hiro(&mut self, status: Status) {
+        if status == self.hiro {
             return;
         }
         if let Status::Failed(reason) = &status {
@@ -1749,7 +2337,7 @@ impl App {
             }
             self.error_count += 1;
         }
-        self.wrapper = status;
+        self.hiro = status;
     }
 
     pub fn add_error(&mut self, error: String) {
@@ -1757,15 +2345,25 @@ impl App {
         push_line(&mut self.errors, error);
     }
 
+    /// Whether Apple limited requests a short while ago.
+    fn is_throttled(&self) -> bool {
+        self.throttled_at.is_some_and(|at| at.elapsed() < RELAX)
+    }
+
+    /// How many downloads may run at once: as set, unless Apple limited requests lately.
+    pub fn limit(&self) -> usize {
+        if self.settings.parallel && !self.is_throttled() { MAX_RUNNING } else { 1 }
+    }
+
     /// Whether any downloads are running or waiting.
     pub fn is_busy(&self) -> bool {
         self.jobs.iter().any(|j| j.state.is_pending())
     }
 
-    /// The next job to run, once the wrapper can serve it.
+    /// The next job to run, once Hiro can.
     pub fn next_job(&self) -> Option<&Job> {
         let running: Vec<&Job> = self.jobs.iter().filter(|j| j.state.is_running()).collect();
-        if !self.signed_in || self.wrapper != Status::Ready || running.len() >= self.limit {
+        if !self.signed_in || self.hiro != Status::Ready || running.len() >= self.limit() {
             return None;
         }
         self.jobs
@@ -1797,7 +2395,11 @@ fn is_links(text: &str) -> bool {
 }
 
 fn same_reason(error: &str, reason: &str) -> bool {
-    error.split_once(": ").is_some_and(|(_, message)| reason.ends_with(message))
+    let Some((_, message)) = error.split_once(": ") else { return false };
+    // As in "[ERROR] track 1/2 failed (id=5): [net] connection reset".
+    let message = message.strip_prefix("[ERROR] ").unwrap_or(message);
+    let message = message.split_once("): ").filter(|_| message.starts_with("track ")).map_or(message, |(_, m)| m);
+    reason.ends_with(&crate::hiro::tidy(message))
 }
 
 fn added_notice(added: usize) -> String {
@@ -1859,8 +2461,10 @@ pub mod tests {
         let songs = names.iter().enumerate().map(|(i, name)| Track {
             id: format!("{}", 100 + i),
             number: i as u32 + 1,
+            disc: 1,
             name: name.to_string(),
             length: "3:21".to_string(),
+            artist: String::new(),
         });
         app.update(Update::Songs { request, songs: Ok(songs.collect()) });
     }
@@ -1999,23 +2603,23 @@ pub mod tests {
     }
 
     #[test]
-    fn jobs_wait_for_the_wrapper_and_can_be_retried() {
+    fn jobs_wait_for_hiro_and_can_be_retried() {
         let mut app = searched();
         press(&mut app, KeyCode::Enter);
         assert!(app.next_job().is_none());
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         assert_eq!(app.next_job().unwrap().id, 0);
 
         app.update(Update::Download {
             id: 0,
-            event: download::Event::Output { line: "Failed to run v4: x".into(), is_problem: true },
+            event: download::Event::Output { line: "[ERROR] track 1/1 failed (id=5): [net] connection reset".into(), is_problem: true },
         });
-        app.set_job_state(0, JobState::Failed("0/1 tracks: Failed to run v4: x".into()));
+        app.set_job_state(0, JobState::Failed("0/1 tracks: connection reset".into()));
         assert_eq!(app.error_count, 1, "one failure is one error");
         assert!(app.next_job().is_none());
 
-        app.set_wrapper(Status::Failed("stopped".into()));
-        assert_eq!(ctrl(&mut app, 'r'), Some(Action::RestartWrapper));
+        app.set_hiro(Status::Failed("stopped".into()));
+        assert_eq!(ctrl(&mut app, 'r'), Some(Action::CheckHiro));
         assert_eq!(app.jobs[0].state, JobState::Waiting);
         assert_eq!(app.finished().count(), 0, "a retried download isn't listed twice");
         app.cancel_pending();
@@ -2032,7 +2636,7 @@ pub mod tests {
     #[test]
     fn several_jobs_run_at_once() {
         let mut app = new_app();
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         let link = |path: &str| format!("https://music.apple.com/us/album/{path}");
         app.paste(&["11", "11?i=99", "22", "33", "44"].map(link).join(" "));
         assert_eq!(running(&mut app), [0, 2, 3], "a song from a running album waits");
@@ -2151,7 +2755,7 @@ pub mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.jobs[1].title, "Album · 2 songs");
         assert_eq!(app.jobs[1].picked, ["101", "102"]);
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         assert_eq!(running(&mut app), [0], "both write to the same folder");
 
         app.cancel_pending();
@@ -2195,6 +2799,9 @@ pub mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.window(), Some(Window::Confirm));
         press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.window(), Some(Window::AtmosOnly), "after the questions, about all three");
+        assert_eq!(app.lossless_offer.len(), 3);
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.window(), None);
         let jobs: Vec<_> = app.jobs.iter().map(|j| (j.title.as_str(), j.format)).collect();
         assert_eq!(
@@ -2208,7 +2815,7 @@ pub mod tests {
         let mut app = new_app();
         app.choice = Choice::Both;
         app.paste("https://music.apple.com/us/album/11");
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         assert_eq!(running(&mut app), [0, 1]);
         app.set_job_state(0, JobState::Done("1/1 track".into()));
         let rows = app.rows();
@@ -2243,10 +2850,10 @@ pub mod tests {
     fn without_signing_in() {
         let mut app = new_app();
         app.signed_in = false;
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         app.open(Window::SignIn);
         let action = press(&mut app, KeyCode::Esc);
-        assert!(matches!(action, Some(Action::SaveSettings { folders: None, settings }) if settings.skip_sign_in));
+        assert!(matches!(action, Some(Action::SaveSettings { folders: None, settings, .. }) if settings.skip_sign_in));
 
         app.paste("https://music.apple.com/us/album/11");
         assert_eq!(app.window(), Some(Window::SignIn));
@@ -2259,19 +2866,129 @@ pub mod tests {
     }
 
     #[test]
+    fn checking_files() {
+        let mut app = new_app();
+        app.folders = ["/a".into(), "/b".into()];
+        ctrl(&mut app, 'p');
+        app.paste("/new");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let folders = Some(["/a/new".to_string(), "/b".to_string()]);
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Action::CheckFiles { again: false, folders }));
+        assert_eq!(app.window(), Some(Window::Damaged));
+        assert!(!app.check_folders_saved(Err("no such folder".into()), ["/a".into(), "/b".into()]));
+        assert_eq!((app.window(), app.form.as_ref().unwrap().error.as_str()), (Some(Window::Settings), "no such folder"));
+        assert!(matches!(press(&mut app, KeyCode::Enter), Some(Action::CheckFiles { .. })));
+        assert!(app.check_folders_saved(Ok(()), ["/a/new".into(), "/b".into()]));
+
+        let problem = Problem::Short { decoded: 30.0, stated: 200.0 };
+        let checked = |name: &str, problem: Option<&Problem>| {
+            Update::FileCheck(check::Progress::Checked { path: name.into(), problem: problem.cloned() })
+        };
+        app.update(Update::FileCheck(check::Progress::Started { known: 5, total: 9 }));
+        app.update(checked("/b", Some(&problem)));
+        app.update(checked("/d", Some(&problem)));
+        press(&mut app, KeyCode::Down);
+        app.update(checked("/c", Some(&problem)));
+        app.update(checked("/x", None));
+        assert_eq!(app.file_check.running, Some((9, 9)));
+        assert_eq!(app.file_check.selected, 2, "still on /d");
+        app.update(checked("/d", None));
+        assert_eq!((app.file_check.selected, app.file_check.damaged.len()), (1, 2), "/d is fine again");
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Action::StopCheck), "the same row stops it");
+        assert!(app.file_check.stopping);
+        app.update(Update::FileCheckEnded(Ok(())));
+        press(&mut app, KeyCode::Esc);
+        ctrl(&mut app, 'e');
+        assert_eq!(press(&mut app, KeyCode::Char('r')), Some(Action::CheckFiles { again: true, folders: None }));
+        app.file_check.missing_tool = Some("ffmpeg");
+        assert_eq!(press(&mut app, KeyCode::Char('s')), None);
+    }
+
+    #[test]
+    fn downloading_damaged_files_again() {
+        let mut app = new_app();
+        let songs = vec![library::tests::song("One", "Album", 7, false), library::tests::song("Two", "Album", 7, false)];
+        let paths: Vec<PathBuf> = songs.iter().map(|song| song.path.clone()).collect();
+        app.library = Arc::new(Library::new(songs.clone()));
+        let problem = Problem::Short { decoded: 30.0, stated: 200.0 };
+        let mut damaged: Vec<Damaged> = paths.iter().map(|path| Damaged { path: path.clone(), problem: problem.clone() }).collect();
+        damaged.push(Damaged { path: "/m/Other.flac".into(), problem });
+        app.file_check.set_known(3, damaged);
+        ctrl(&mut app, 'e');
+        press(&mut app, KeyCode::Down);
+
+        let Some(Action::Redownload { albums, storefront }) = press(&mut app, KeyCode::Enter) else { panic!() };
+        assert_eq!((albums.len(), albums[0].songs.as_slice(), storefront.as_str()), (1, &songs[1..], "us"));
+        assert!(app.notice.starts_with("Looking up 1 damaged song"), "{}", app.notice);
+        let Some(Action::Redownload { albums, .. }) = press(&mut app, KeyCode::Char('a')) else { panic!() };
+        assert_eq!(albums[0].songs.len(), 2);
+        assert_eq!(app.error_count, 1, "the file that isn't in the library");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert!(app.notice.contains("doesn't know which album"), "{}", app.notice);
+
+        let plan = redownload::Plan {
+            title: "Album · 2 damaged songs".into(),
+            url: "https://music.apple.com/us/album/7".into(),
+            picked: vec!["71".into(), "72".into()],
+            format: Format::Lossless,
+            files: paths.clone(),
+        };
+        app.update(Update::Redownload { plans: vec![plan.clone()], problems: vec![] });
+        assert_eq!(app.jobs[0].replacing, paths);
+        assert!(app.notice.starts_with("Added 1 download"), "{}", app.notice);
+        assert!(app.is_redownloading(&paths[0]));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), None, "only the one it can't download is left");
+        app.file_check.selected = 0;
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert_eq!(app.notice, "Already being downloaded again");
+        app.update(Update::Redownload { plans: vec![plan], problems: vec!["x".into()] });
+        assert_eq!(app.jobs.len(), 1, "queued meanwhile");
+
+        app.set_job_state(0, JobState::Running);
+        let event = download::Event::Replaced { new: vec![paths[0].clone()], kept: vec![paths[1].clone()] };
+        app.update(Update::Download { id: 0, event });
+        assert_eq!(app.file_check.verify, &paths[..1], "checked next");
+        assert!(app.errors.back().unwrap().contains("not replaced"));
+        app.set_job_state(0, JobState::Done("2/2 tracks".into()));
+        assert!(!app.is_redownloading(&paths[1]), "it can be tried again");
+    }
+
+    #[test]
     fn changing_settings() {
         let mut app = new_app();
         app.folders = ["/a".into(), "/b".into()];
         ctrl(&mut app, 'p');
         press(&mut app, KeyCode::Up);
+        assert_eq!(app.form.as_ref().unwrap().focus, SettingsForm::CONVERT, "keeping originals is hidden");
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.form.as_ref().unwrap().focus, SettingsForm::PARALLEL);
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Char(' '));
-        let expected = Settings { confirm_paste: true, skip_sign_in: false, covers: Covers::Blocks };
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char(' '));
+        let expected = Settings {
+            confirm_paste: true,
+            covers: Covers::Blocks,
+            convert: Convert::Flac,
+            keep_original: true,
+            parallel: false,
+            ..Settings::default()
+        };
         let action = press(&mut app, KeyCode::Enter);
         assert_eq!(action, Some(Action::SaveSettings { folders: None, settings: expected }));
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Down);
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.form.as_ref().unwrap().focus, 0, "round to the first folder");
         ctrl(&mut app, 'u');
         app.paste("/new folder\n");
         let action = press(&mut app, KeyCode::Enter);
@@ -2281,7 +2998,7 @@ pub mod tests {
         assert_eq!(app.form.as_ref().unwrap().error, "no");
         assert!(!app.settings.confirm_paste);
         app.settings_saved(Ok(()), expected, ["/new folder".into(), "/b".into()]);
-        assert_eq!((app.window(), app.settings.confirm_paste), (None, true));
+        assert_eq!((app.window(), app.settings.confirm_paste, app.settings.keep_original), (None, true, true));
     }
 
     #[test]
@@ -2329,7 +3046,7 @@ pub mod tests {
     #[test]
     fn the_highlight_stays_put() {
         let mut app = new_app();
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         app.paste("https://music.apple.com/us/album/11 https://music.apple.com/us/album/22");
         assert_eq!(running(&mut app), [0, 1]);
         let songs = |count| Progress { total: 3, songs: vec![download::Song::default(); count] };
@@ -2377,9 +3094,9 @@ pub mod tests {
         let kinds: Vec<Kind> = app.results.items.iter().map(|i| i.kind).collect();
         assert_eq!(kinds, [Kind::LibraryAlbum, Kind::LibrarySong, Kind::Song, Kind::Album, Kind::Album]);
         assert_eq!(app.results.items[1].detail, "Artist · Older");
-        assert_eq!(app.owned(&app.results.items[1]), Owned::Song(Have { lossless: true, atmos: false }));
-        assert_eq!(app.owned(&app.results.items[2]), Owned::Song(Have { lossless: true, atmos: true }));
-        assert_eq!(app.owned(&app.results.items[3]), Owned::Album(AlbumHave { lossless: 2, atmos: 1 }, 3));
+        assert_eq!(app.owned(&app.results.items[1]), Owned::Song(Have { lossless: true, ..Have::default() }));
+        assert_eq!(app.owned(&app.results.items[2]), Owned::Song(Have { lossless: true, atmos: true, aac: false }));
+        assert_eq!(app.owned(&app.results.items[3]), Owned::Album(AlbumHave { lossless: 2, atmos: 1, aac: 0 }, 3));
         assert_eq!(app.owned(&app.results.items[4]), Owned::Nothing);
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
         assert_eq!(app.results.selected, 2, "both library kinds are one section");
@@ -2412,7 +3129,7 @@ pub mod tests {
     #[test]
     fn failures_are_tried_again() {
         let mut app = new_app();
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         app.paste("https://music.apple.com/us/album/11");
         assert_eq!(running(&mut app), [0]);
         let fail = |app: &mut App, reason: &str| {
@@ -2448,7 +3165,7 @@ pub mod tests {
     #[test]
     fn counting_a_batch() {
         let mut app = new_app();
-        app.set_wrapper(Status::Ready);
+        app.set_hiro(Status::Ready);
         app.paste("https://music.apple.com/us/album/11 https://music.apple.com/us/album/22");
         assert_eq!(app.batch, (0, 2));
         app.set_job_state(0, JobState::Done("1/1 track".into()));
@@ -2556,15 +3273,176 @@ pub mod tests {
         assert!(app.output.iter().any(|line| line.contains("line 3: nope")));
     }
 
+    /// Paste a playlist link and answer the request for its songs.
+    pub fn open_playlist(app: &mut App) {
+        let url = "https://music.apple.com/us/playlist/hits/pl.abc";
+        let Some(Action::Playlist { request, url }) = app.paste(url) else { panic!() };
+        assert_eq!(url, "https://music.apple.com/us/playlist/pl.abc");
+        let song = |number: u32, name: &str, artist: &str| playlist::Song {
+            number,
+            name: name.into(),
+            artist: artist.into(),
+        };
+        let songs = vec![song(1, "One", "A"), song(2, "Two", "B"), song(3, "Three", "A")];
+        app.update(Update::Playlist { request, result: Ok(("Hits".into(), songs)) });
+    }
+
+    #[test]
+    fn picking_from_a_playlist() {
+        let mut app = new_app();
+        open_playlist(&mut app);
+        let picker = app.picker.as_ref().unwrap();
+        assert!(picker.is_playlist() && picker.is_whole_album());
+        assert_eq!((picker.album.name.as_str(), picker.songs[1].artist.as_str()), ("Hits", "B"));
+        press(&mut app, KeyCode::Enter);
+        let job = &app.jobs[0];
+        assert_eq!((job.title.as_str(), job.url.as_str()), ("Hits", "https://music.apple.com/us/playlist/pl.abc"));
+        assert!(job.picked.is_empty(), "the whole playlist, in its own folder");
+
+        open_playlist(&mut app);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        let job = &app.jobs[1];
+        assert_eq!((job.title.as_str(), job.picked.clone()), ("Hits · 2 songs", vec!["1".to_string(), "3".into()]));
+    }
+
+    #[test]
+    fn getting_the_albums_of_a_playlist() {
+        let mut app = new_app();
+        let action = ctrl(&mut app, 'w');
+        assert_eq!(action, None);
+        open_playlist(&mut app);
+        press(&mut app, KeyCode::Char(' '));
+        let Some(Action::FindAlbums { request, songs, .. }) = ctrl(&mut app, 'w') else { panic!() };
+        assert_eq!(songs, [("Two".to_string(), "B".to_string()), ("Three".into(), "A".into())]);
+        assert_eq!(ctrl(&mut app, 'w'), None, "once at a time");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.jobs.is_empty(), "not while finding");
+        app.update(Update::FindingAlbums { request, done: 1 });
+        assert_eq!(app.picker.as_ref().unwrap().finding, Some((1, 2)));
+
+        let album = |number| item(Kind::Album, &format!("Album {number}"), number);
+        let albums = vec![album(77), album(77), album(88)];
+        app.update(Update::Albums { request, albums, missing: vec!["Gone by C".into()], errors: vec![] });
+        let titles: Vec<&str> = app.jobs.iter().map(|j| j.title.as_str()).collect();
+        assert_eq!(titles, ["Album 77", "Album 88"], "each album once: {}", app.notice);
+        assert!(app.picker.is_none() && app.window().is_none());
+        assert!(app.notice.contains("1 songs' albums not found"), "{}", app.notice);
+        assert!(app.output.back().unwrap().contains("Gone by C"));
+
+        open_playlist(&mut app);
+        ctrl(&mut app, 'w');
+        assert_eq!(press(&mut app, KeyCode::Esc), Some(Action::CancelAlbums));
+        assert_eq!(app.window(), None);
+    }
+
+    #[test]
+    fn the_sign_in_form() {
+        let mut app = new_app();
+        ctrl(&mut app, 's');
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.sign_in.field, Field::Password);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.sign_in.field, Field::User);
+        type_text(&mut app, "me@example.com");
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!((action, app.sign_in.field), (None, Field::Password), "Enter goes on to the password");
+    }
+
+    #[test]
+    fn checking_every_result() {
+        let mut app = searched();
+        assert_eq!(app.next_unchecked(), Some((11, "https://music.apple.com/us/album/x/1000".to_string())));
+        app.checks.insert(11, FormatCheck::Checking);
+        assert_eq!(app.next_unchecked().map(|(id, _)| id), Some(22));
+        app.checks.insert(22, FormatCheck::Failed);
+        assert_eq!(app.next_unchecked(), None, "artists aren't checked, nor failures again");
+
+        let mut app = searched();
+        let many = (100..140).map(|n| item(Kind::Album, "Album", n)).collect();
+        app.results.items = many;
+        for n in 100..100 + CHECKED_RESULTS as u64 {
+            app.checks.insert(n, FormatCheck::Failed);
+        }
+        assert_eq!(app.next_unchecked(), None, "only the first ones");
+        app.checks.clear();
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.next_unchecked(), None, "not once the results are closed");
+    }
+
+    #[test]
+    fn parallel_downloads() {
+        let mut app = new_app();
+        assert_eq!(app.limit(), MAX_RUNNING);
+        app.paste("https://music.apple.com/us/album/x/11");
+        app.update(Update::Download { id: 0, event: download::Event::Throttled });
+        assert_eq!(app.limit(), 1, "Apple is limiting requests");
+        app.throttled_at = Some(Instant::now() - RELAX - Duration::from_secs(1));
+        assert_eq!(app.limit(), MAX_RUNNING, "back to normal after a quiet while");
+        app.settings.parallel = false;
+        assert_eq!(app.limit(), 1);
+    }
+
+    #[test]
+    fn suggests_one_at_a_time_for_big_batches() {
+        let mut app = new_app();
+        let links: Vec<String> = (10..10 + BIG_BATCH).map(|id| format!("https://music.apple.com/us/album/{id}")).collect();
+        app.paste(&links[..BIG_BATCH - 1].join(" "));
+        assert_eq!(app.window(), None, "not big yet");
+        app.paste(&links.join(" "));
+        assert_eq!(app.window(), None, "only the one new download counts");
+
+        let mut app = new_app();
+        app.paste(&links.join(" "));
+        assert_eq!((app.window(), app.big_batch), (Some(Window::BigBatch), Some(BIG_BATCH)));
+        let action = press(&mut app, KeyCode::Char('o'));
+        assert!(matches!(action, Some(Action::SaveSettings { settings, .. }) if !settings.parallel));
+        assert_eq!((app.window(), app.limit()), (None, 1));
+
+        let mut app = new_app();
+        app.settings.parallel = false;
+        app.paste(&links.join(" "));
+        assert_eq!(app.window(), None, "already one at a time");
+    }
+
+    #[test]
+    fn warns_once_about_atmos_only() {
+        let mut app = new_app();
+        app.choice = Choice::Atmos;
+        app.paste("https://music.apple.com/us/album/x/11");
+        assert_eq!(app.window(), Some(Window::AtmosOnly));
+        assert_eq!(app.lossless_offer.len(), 1);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.window(), None);
+        let formats: Vec<Format> = app.jobs.iter().map(|j| j.format).collect();
+        assert_eq!(formats, [Format::Atmos, Format::Lossless]);
+
+        app.paste("https://music.apple.com/us/album/x/22");
+        assert_eq!(app.window(), None, "only once a session");
+
+        let mut app = new_app();
+        app.choice = Choice::Both;
+        app.paste("https://music.apple.com/us/album/x/11");
+        assert_eq!(app.window(), None, "a lossless copy is coming");
+
+        let mut app = new_app();
+        app.choice = Choice::Atmos;
+        app.paste("https://music.apple.com/us/album/x/11");
+        let action = press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(action, Some(Action::SaveSettings { folders: None, settings, .. }) if settings.hide_atmos_warning));
+        assert_eq!(app.jobs.len(), 1);
+    }
+
     #[test]
     fn atmos_availability() {
         let mut app = searched();
         assert_eq!(app.atmos_wanted(), Some((11, "https://music.apple.com/us/album/x/1000".into())));
-        app.atmos.insert(11, AtmosCheck::Checking);
+        app.checks.insert(11, FormatCheck::Checking);
         assert_eq!(app.atmos_wanted(), None, "being checked");
-        let track = |name: &str, atmos| formats::Track { name: name.into(), atmos };
-        app.update(Update::Atmos { album_id: 11, result: Ok(vec![track("Other", true), track("Song", false)]) });
-        app.update(Update::Atmos { album_id: 22, result: Ok(vec![track("One", true), track("Two", false)]) });
+        let track = |name: &str, atmos| formats::Track { name: name.into(), atmos, ..Default::default() };
+        app.update(Update::Formats { album_id: 11, result: Ok(vec![track("Other", true), track("Song", false)]) });
+        app.update(Update::Formats { album_id: 22, result: Ok(vec![track("One", true), track("Two", false)]) });
         assert_eq!(app.item_atmos(&app.results.items[0]), Some(false));
         assert_eq!(app.item_atmos(&app.results.items[1]), Some(true));
 
@@ -2590,7 +3468,7 @@ pub mod tests {
         assert!(app.notice.contains("no Atmos version"), "{}", app.notice);
 
         // A failed check is remembered so it isn't repeated, and marks nothing.
-        app.update(Update::Atmos { album_id: 33, result: Err("Cannot check for Atmos: x".into()) });
-        assert_eq!(app.atmos.get(&33), Some(&AtmosCheck::Failed));
+        app.update(Update::Formats { album_id: 33, result: Err("Cannot check for Atmos: x".into()) });
+        assert_eq!(app.checks.get(&33), Some(&FormatCheck::Failed));
     }
 }

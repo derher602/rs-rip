@@ -12,6 +12,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 nix = { version = "0.30", features = ["fs", "signal", "user"] }
+plist = "1"
 ratatui = "0.30"
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
