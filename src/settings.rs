@@ -24,6 +24,8 @@ pub struct Settings {
     pub keep_original: bool,
     /// Run several downloads at once.
     pub parallel: bool,
+    /// Name Atmos albums "Album (Atmos)" in their tags, so players keep them apart from lossless.
+    pub atmos_album: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             convert: Convert::default(),
             keep_original: false,
             parallel: true,
+            atmos_album: true,
         }
     }
 }

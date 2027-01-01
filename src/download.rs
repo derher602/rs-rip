@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
 use crate::settings::Convert;
-use crate::{convert, hiro, redownload};
+use crate::{convert, hiro, redownload, tags};
 
 /// Separates an album's name from how many of its songs were picked.
 pub const PICKED_MARK: &str = " · ";
@@ -213,11 +213,19 @@ impl Handle {
     }
 }
 
-/// What to turn lossless downloads into, and whether to keep the downloaded file too.
+/// What to turn lossless downloads into, and whether to keep the downloaded file too. Also
+/// whether Atmos albums are named "Album (Atmos)".
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Conversion {
     pub to: Convert,
     pub keep_original: bool,
+    pub atmos_album: bool,
+}
+
+impl Conversion {
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Conversion { to: settings.convert, keep_original: settings.keep_original, atmos_album: settings.atmos_album }
+    }
 }
 
 /// The arguments for `hiro run`, after the links.
@@ -293,8 +301,10 @@ pub fn start(
     let mut log = OpenOptions::new().create(true).append(true).open(paths.downloads_log()).ok();
     let number = job.id + 1;
     let header = format!("--- {} ({})", job.url, job.format.label());
+    let format = job.format.label();
     let (replacing, picked) = (job.replacing.clone(), job.picked.clone());
     let mut tracker = Tracker { picked: job.expected(), title: job.title.clone(), ..Tracker::default() };
+    let mark_atmos = job.format == Format::Atmos && conversion.atmos_album;
     let conversion = if job.format == Format::Lossless { Some(conversion) } else { None };
 
     let thread = thread::spawn(move || {
@@ -339,7 +349,10 @@ pub fn start(
         let mut state = if stopped {
             JobState::Cancelled
         } else {
-            tracker.outcome(status.map(|s| s.to_string()).unwrap_or_default())
+            match tracker.outcome(status.map(|s| s.to_string()).unwrap_or_default()) {
+                JobState::Unavailable(_) => JobState::Unavailable(format!("not available in {format}")),
+                state => state,
+            }
         };
         // Which damaged file each new one replaces, by the song's id.
         let replaces = replaced_files(&tracker, &picked, &replacing);
@@ -350,6 +363,16 @@ pub fn start(
                     JobState::Done(text) | JobState::Partial(text) => JobState::Partial(format!("{text}, {problem}")),
                     other => other,
                 };
+            }
+        }
+        // Finished songs are kept when stopped too, so they are marked either way.
+        if mark_atmos {
+            for (_, path) in tracker.written.iter().filter(|(_, path)| path.is_file()) {
+                match tags::mark_atmos(path) {
+                    Ok(true) => write_log(&format!("album marked (Atmos): {}", path.display())),
+                    Ok(false) => {}
+                    Err(e) => write_log(&format!("[ERROR] album not marked (Atmos): {}: {e}", path.display())),
+                }
             }
         }
         // Only now are new files where they belong.
@@ -687,6 +710,14 @@ impl Tracker {
                 self.written.push((index, path));
             }
         } else if let Some(problem) = line.strip_prefix("[ERROR] ") {
+            // A song that isn't there in this format, or was saved before, is not a problem.
+            let result = song_result(problem);
+            if !matches!(result, SongResult::Failed(_)) {
+                if let Some(song) = self.progress.songs.iter_mut().find(|song| song.result.is_none()) {
+                    song.result = Some(result);
+                }
+                return false;
+            }
             self.last_problem = Some(hiro::tidy(problem));
             return true;
         }
@@ -847,6 +878,11 @@ mod tests {
 
         let mut missing = Tracker { title: "Song".into(), ..Tracker::default() };
         missing.feed("link: kind=song id=33 quality=atmos source=subplayback");
+        let is_problem = missing.feed("[ERROR] [playlist] no variant matches the requested quality (quality=atmos)");
+        assert!(!is_problem, "not an error, just not there in Atmos");
+        assert_eq!((missing.last_problem.as_ref(), missing.progress.songs[0].result.as_ref()), (None, Some(&SongResult::Unavailable)));
+        assert!(missing.feed("[ERROR] [net] connection reset"), "real problems still are");
+        missing.last_problem = None;
         missing.read_summary(r#"{"ok": false, "error": {"message": "[playlist] no variant matches the requested quality"}}"#);
         assert!(matches!(missing.outcome(String::new()), JobState::Unavailable(_)));
     }
@@ -952,7 +988,7 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.add_song("11", "One".into());
         tracker.written = vec![(0, song.clone())];
-        let conversion = Conversion { to: Convert::Flac, keep_original: false };
+        let conversion = Conversion { to: Convert::Flac, keep_original: false, atmos_album: true };
         let problems = convert_files(&mut tracker, &HashMap::new(), conversion, &AtomicBool::new(false), &mut |_| {});
         let left = (song.exists(), fs::read_to_string(&had).unwrap());
         fs::remove_dir_all(&dir).unwrap();

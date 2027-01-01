@@ -19,6 +19,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
+use crate::apple_library;
 use crate::check::{self, Checks};
 use crate::config::{self, Paths};
 use crate::download::{self, Conversion, Format, JobState};
@@ -31,8 +32,9 @@ use crate::login;
 use crate::playlist;
 use crate::redownload;
 use crate::search;
+use crate::tags;
 use crate::settings::Settings;
-use app::{Action, App, FormatCheck, Update, Window};
+use app::{Action, App, FormatCheck, Update, Wanted, Window};
 use art::Art;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -278,7 +280,7 @@ impl Worker {
                 let paths = self.paths.clone();
                 self.in_background(move || Update::Playlist { request, result: playlist::list(&paths, &url) });
             }
-            Action::FindAlbums { request, songs, storefront } => {
+            Action::FindAlbums { request, songs, storefront, .. } => {
                 self.cancel_album_search();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 self.album_search = Some(cancelled.clone());
@@ -318,6 +320,13 @@ impl Worker {
                     Update::Redownload { plans, problems }
                 });
             }
+            Action::IgnoreDamaged { files, ignored } => {
+                let places = if files.is_empty() { self.music_folders() } else { files };
+                if let Err(e) = check::set_ignored(&self.paths.checks(), &places, ignored) {
+                    app.add_error(e);
+                }
+                self.load_checks(app);
+            }
             Action::StopCheck => {
                 if let Some((_, stop)) = &self.file_check {
                     stop.store(true, Ordering::Relaxed);
@@ -347,9 +356,7 @@ impl Worker {
             }
             Action::Import(path) => {
                 let storefront = app.storefront.clone();
-                self.in_background(move || {
-                    Update::Imported(config::expand(&path).and_then(|path| import::read(&path, &storefront)))
-                });
+                self.in_background(move || read_import(&path, &storefront));
             }
         }
     }
@@ -364,6 +371,7 @@ impl Worker {
         match Checks::load(&self.paths.checks()) {
             Ok(checks) => {
                 let (count, damaged) = checks.within(&self.music_folders());
+                app.file_check.ignored = checks.ignored(&self.music_folders());
                 app.file_check.set_known(count, damaged);
             }
             Err(e) => app.add_error(e),
@@ -443,6 +451,7 @@ impl Worker {
             .filter_map(|format| Some((self.paths.save_dir(format)?, format)))
             .collect();
         let (old, path, sender) = (app.library.clone(), self.paths.library(), self.sender.clone());
+        let (mark_atmos, checks) = (app.settings.atmos_album, self.paths.checks());
         let recover = !std::mem::replace(&mut self.recovered, true);
         self.scan = Some(thread::spawn(move || {
             if recover {
@@ -455,12 +464,33 @@ impl Worker {
             let (songs, problems) = library::scan(&folders, &old.songs, |found| {
                 let _ = sender.send(Update::Indexing(found));
             });
-            let library = Library::new(songs);
+            let mut songs = songs;
+            let library = Library::new(songs.clone());
             let mut problems = problems;
             if library.songs != old.songs
                 && let Err(e) = library.save(&path)
             {
                 problems.push(e);
+            }
+            let _ = sender.send(Update::Library { library: Arc::new(library), problems });
+            if !mark_atmos {
+                return;
+            }
+            // Atmos songs from before their albums were marked, once.
+            let (marked, mut problems, changed) = tags::mark_library(&mut songs, |_| {});
+            if marked == 0 && problems.is_empty() {
+                return;
+            }
+            if let Err(e) = check::restamp(&checks, &changed) {
+                problems.push(e);
+            }
+            let library = Library::new(songs);
+            if let Err(e) = library.save(&path) {
+                problems.push(e);
+            }
+            if marked > 0 {
+                let plural = if marked == 1 { "" } else { "s" };
+                problems.push(format!("named the albums of {marked} Atmos song{plural} \"Album (Atmos)\""));
             }
             let _ = sender.send(Update::Library { library: Arc::new(library), problems });
         }));
@@ -481,7 +511,7 @@ impl Worker {
             let send = move |event| {
                 let _ = sender.send(Update::Download { id, event });
             };
-            let conversion = Conversion { to: app.settings.convert, keep_original: app.settings.keep_original };
+            let conversion = Conversion::from_settings(&app.settings);
             match download::start(&self.paths, job, conversion, &[], send) {
                 Ok(handle) => {
                     self.active.insert(id, handle);
@@ -493,10 +523,10 @@ impl Worker {
     }
 }
 
-/// Look up the album of each song, one at a time, as Apple limits how fast it may be asked.
+/// Look up each song and its album, one at a time, as Apple limits how fast it may be asked.
 fn find_albums(
     request: usize,
-    songs: &[(String, String)],
+    songs: &[Wanted],
     storefront: &str,
     sender: &Sender<Update>,
     cancelled: &AtomicBool,
@@ -511,18 +541,18 @@ fn find_albums(
         !cancelled.load(Ordering::Relaxed)
     };
     let (mut albums, mut missing, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-    for (done, (name, artist)) in songs.iter().enumerate() {
+    for (done, Wanted { name, artist, album }) in songs.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             return;
         }
-        let mut found = search::song_album(name, artist, storefront);
+        let mut found = search::find_song(name, artist, album, storefront);
         for time in PATIENCE {
             match &found {
                 Err(e) if e.contains("limiting") => {
                     if !wait(time) {
                         return;
                     }
-                    found = search::song_album(name, artist, storefront);
+                    found = search::find_song(name, artist, album, storefront);
                 }
                 _ => break,
             }
@@ -541,7 +571,22 @@ fn find_albums(
             return;
         }
     }
-    let _ = sender.send(Update::Albums { request, albums, missing, errors });
+    let _ = sender.send(Update::Albums { request, found: albums, missing, errors });
+}
+
+/// A file of links, or the library Apple's Music app exports, with its playlists.
+fn read_import(path: &str, storefront: &str) -> Update {
+    let path = match config::expand(path) {
+        Ok(path) => path,
+        Err(e) => return Update::Imported(Err(e)),
+    };
+    let mut start = [0u8; 512];
+    let read = File::open(&path).and_then(|mut file| file.read(&mut start)).unwrap_or(0);
+    let start = String::from_utf8_lossy(&start[..read]);
+    if start.trim_start().starts_with("<?xml") && start.contains("<plist") {
+        return Update::LibraryPlaylists(apple_library::read(&path));
+    }
+    Update::Imported(import::read(&path, storefront))
 }
 
 /// Where music is saved, as shown in the settings.
@@ -566,4 +611,33 @@ fn tail(path: &Path, lines: usize) -> VecDeque<String> {
         .copied()
         .map(download::strip_controls)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_exports_are_told_from_lists_of_links() {
+        let dir = std::env::temp_dir().join(format!("rs-rip-import-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (export, list) = (dir.join("Library.xml"), dir.join("list.txt"));
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Tracks</key><dict>
+<key>7</key><dict><key>Track ID</key><integer>7</integer><key>Name</key><string>One</string><key>Artist</key><string>A</string></dict>
+</dict><key>Playlists</key><array>
+<dict><key>Name</key><string>Mix</string><key>Playlist Items</key><array><dict><key>Track ID</key><integer>7</integer></dict></array></dict>
+</array></dict></plist>"#;
+        fs::write(&export, plist).unwrap();
+        fs::write(&list, "https://music.apple.com/us/album/name/1234567\n").unwrap();
+        let from_export = read_import(export.to_str().unwrap(), "us");
+        let from_list = read_import(list.to_str().unwrap(), "us");
+        fs::remove_dir_all(&dir).unwrap();
+
+        let Update::LibraryPlaylists(Ok(playlists)) = from_export else { panic!() };
+        assert_eq!((playlists[0].name.as_str(), playlists[0].tracks[0].name.as_str()), ("Mix", "One"));
+        let Update::Imported(Ok((links, _))) = from_list else { panic!() };
+        assert_eq!(links.len(), 1);
+    }
 }

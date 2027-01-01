@@ -39,7 +39,7 @@ pub fn job(title: String, url: String, picked: Vec<String>, format: Format) -> J
 /// Run a job until it ends, or until `stop` is set.
 pub fn download(paths: &Paths, job: &Job, extra: &[OsString], stop: &AtomicBool) -> Result<Finished, String> {
     let settings = Settings::load(&paths.settings()).unwrap_or_default();
-    let conversion = Conversion { to: settings.convert, keep_original: settings.keep_original };
+    let conversion = Conversion::from_settings(&settings);
     let (sender, events) = mpsc::channel();
     let handle = download::start(paths, job, conversion, extra, move |event| {
         let _ = sender.send(event);

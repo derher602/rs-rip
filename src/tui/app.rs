@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::ui::LOG_LINES;
+use crate::apple_library::Playlist;
 use crate::check::{self, Damaged, Problem};
 use crate::formats;
 use crate::download::{self, Format, Job, JobState, PICKED_MARK, Progress, SongResult};
@@ -82,8 +83,8 @@ pub enum Action {
     Songs { request: usize, album_id: String, storefront: String },
     /// List the songs of a playlist.
     Playlist { request: usize, url: String },
-    /// Find the albums of these songs, given as name and artist.
-    FindAlbums { request: usize, songs: Vec<(String, String)>, storefront: String },
+    /// Find these songs and their albums. `whole` gets the whole albums, otherwise the songs.
+    FindAlbums { request: usize, songs: Vec<Wanted>, storefront: String, whole: bool },
     /// Stop finding them.
     CancelAlbums,
     /// Cancel the running jobs with these ids.
@@ -103,6 +104,36 @@ pub enum Action {
     StopCheck,
     /// Find damaged songs on Apple Music, to download them again.
     Redownload { albums: Vec<redownload::Album>, storefront: String },
+    /// Stop listing these damaged files, as they play fine, or with `ignored` false, list again
+    /// all that were.
+    IgnoreDamaged { files: Vec<PathBuf>, ignored: bool },
+}
+
+/// A song to find on Apple Music, by its name, artist and, if known, album.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Wanted {
+    pub name: String,
+    pub artist: String,
+    pub album: String,
+}
+
+/// The playlists of a library that Apple's Music app exported, to choose from.
+#[derive(Debug, Default)]
+pub struct MyPlaylists {
+    pub playlists: Vec<Playlist>,
+    /// Only playlists whose names have this in them are listed.
+    pub filter: String,
+    /// Of the listed ones.
+    pub selected: usize,
+}
+
+impl MyPlaylists {
+    /// The listed playlists, by their place among all of them.
+    pub fn listed(&self) -> Vec<usize> {
+        let filter = library::plain(&self.filter);
+        let names = self.playlists.iter().map(|p| library::plain(&p.name));
+        names.enumerate().filter(|(_, name)| name.contains(&filter)).map(|(i, _)| i).collect()
+    }
 }
 
 /// Something that happened in the background.
@@ -119,8 +150,11 @@ pub enum Update {
     Playlist { request: usize, result: Result<(String, Vec<playlist::Song>), String> },
     /// How many songs' albums were looked for so far.
     FindingAlbums { request: usize, done: usize },
-    /// The albums of a playlist's songs, the songs whose album wasn't found, and what went wrong.
-    Albums { request: usize, albums: Vec<Item>, missing: Vec<String>, errors: Vec<String> },
+    /// The albums of a playlist's songs with each song's id, the songs that weren't found, and
+    /// what went wrong.
+    Albums { request: usize, found: Vec<(Item, String)>, missing: Vec<String>, errors: Vec<String> },
+    /// The playlists in an exported library.
+    LibraryPlaylists(Result<Vec<Playlist>, String>),
     /// Names for pasted links, with their URLs.
     Titles(Vec<(String, String)>),
     Download { id: usize, event: download::Event },
@@ -158,6 +192,8 @@ pub struct FileCheck {
     pub missing_tool: Option<&'static str>,
     /// New files that replaced damaged ones, to check once nothing else is being checked.
     pub verify: Vec<PathBuf>,
+    /// How many damaged files were said to play fine, so they aren't listed.
+    pub ignored: usize,
 }
 
 impl FileCheck {
@@ -239,6 +275,8 @@ pub enum Window {
     Downloads,
     /// Asks for a file of links.
     Import,
+    /// The playlists of an exported library.
+    MyPlaylists,
     /// Asks what to get of an artist.
     Discography,
     /// Explains that few players can play Atmos, after getting only Atmos.
@@ -369,6 +407,11 @@ pub struct SongPicker {
     pub problem: String,
     /// How many of how many songs' albums were looked for, while that's going on.
     pub finding: Option<(usize, usize)>,
+    /// Whether that is to get whole albums, rather than the songs.
+    pub whole_albums: bool,
+    /// For a playlist from an exported library, each song's album. These have no link, so
+    /// their songs are found on Apple Music one by one.
+    pub from_file: Option<Vec<String>>,
 }
 
 impl SongPicker {
@@ -397,10 +440,11 @@ pub struct SettingsForm {
     pub confirm_paste: bool,
     pub covers: Covers,
     pub parallel: bool,
+    pub atmos_album: bool,
     pub convert: Convert,
     pub keep_original: bool,
-    /// The folders, then checking files, the toggle, the covers, parallel downloads, what to convert to and
-    /// keeping originals.
+    /// The folders, then checking files, the toggle, the covers, parallel downloads, marking Atmos
+    /// albums, what to convert to and keeping originals.
     pub focus: usize,
     pub error: String,
 }
@@ -410,9 +454,10 @@ impl SettingsForm {
     pub const CONFIRM_PASTE: usize = 3;
     pub const COVERS: usize = 4;
     pub const PARALLEL: usize = 5;
-    pub const CONVERT: usize = 6;
-    pub const KEEP_ORIGINAL: usize = 7;
-    const FIELDS: usize = 8;
+    pub const ATMOS_ALBUM: usize = 6;
+    pub const CONVERT: usize = 7;
+    pub const KEEP_ORIGINAL: usize = 8;
+    const FIELDS: usize = 9;
 }
 
 /// Which download a row is about: its link and any songs picked from it.
@@ -561,6 +606,7 @@ pub struct App {
     pub import_path: String,
     pub import_error: String,
     pub discography: Discography,
+    pub my_playlists: MyPlaylists,
     /// By album id.
     pub checks: HashMap<u64, FormatCheck>,
     /// What Ctrl+T would also get in Atmos: titles, links and picked songs.
@@ -620,6 +666,7 @@ impl App {
             import_path: String::new(),
             import_error: String::new(),
             discography: Discography::default(),
+            my_playlists: MyPlaylists::default(),
             checks: HashMap::new(),
             atmos_offer: Vec::new(),
             lossless_offer: Vec::new(),
@@ -659,6 +706,10 @@ impl App {
             Some(Window::SignIn) => return self.sign_in_key(key),
             Some(Window::Settings) => return self.settings_key(key),
             Some(Window::Import) => return self.import_key(key),
+            Some(Window::MyPlaylists) if !ctrl => {
+                self.my_playlists_key(key);
+                return None;
+            }
             Some(Window::Discography) => {
                 self.discography_key(key);
                 return None;
@@ -671,6 +722,11 @@ impl App {
                     KeyCode::Char('r' | 'R') if self.file_check.running.is_none() => self.check_files(true),
                     KeyCode::Enter => self.redownload(false),
                     KeyCode::Char('a' | 'A') => self.redownload(true),
+                    KeyCode::Char('i') => self.ignore_damaged(false),
+                    KeyCode::Char('I') => self.ignore_damaged(true),
+                    KeyCode::Char('u' | 'U') if self.file_check.ignored > 0 && self.file_check.running.is_none() => {
+                        Some(Action::IgnoreDamaged { files: Vec::new(), ignored: false })
+                    }
                     _ => None,
                 };
             }
@@ -692,7 +748,7 @@ impl App {
                 self.open(Window::Import);
             }
             KeyCode::Char('t') if ctrl => self.add_atmos(),
-            KeyCode::Char('w') if ctrl => return self.find_albums(),
+            KeyCode::Char('w') if ctrl => return self.find_albums(true),
             KeyCode::Char('x') if ctrl => return self.cancel_download(),
             KeyCode::Char('s') if ctrl => self.open_sign_in(),
             KeyCode::Char('p') if ctrl => self.open_settings(),
@@ -863,6 +919,7 @@ impl App {
             confirm_paste: self.settings.confirm_paste,
             covers: self.settings.covers,
             parallel: self.settings.parallel,
+            atmos_album: self.settings.atmos_album,
             convert: self.settings.convert,
             keep_original: self.settings.keep_original,
             focus: 0,
@@ -899,6 +956,7 @@ impl App {
                     confirm_paste: form.confirm_paste,
                     covers: form.covers,
                     parallel: form.parallel,
+                    atmos_album: form.atmos_album,
                     convert: form.convert,
                     keep_original: form.keep_original,
                     ..self.settings
@@ -921,6 +979,9 @@ impl App {
                 None if form.focus == SettingsForm::PARALLEL && key.code == KeyCode::Char(' ') => {
                     form.parallel ^= true;
                 }
+                None if form.focus == SettingsForm::ATMOS_ALBUM && key.code == KeyCode::Char(' ') => {
+                    form.atmos_album ^= true;
+                }
                 None if form.focus == SettingsForm::CONVERT && changes => {
                     form.convert = form.convert.step(key.code != KeyCode::Left);
                 }
@@ -931,6 +992,28 @@ impl App {
             },
         }
         None
+    }
+
+    /// Stop listing the highlighted damaged file, or all of them, as they play fine.
+    fn ignore_damaged(&mut self, all: bool) -> Option<Action> {
+        let check = &mut self.file_check;
+        if check.running.is_some() {
+            check.error = "Stop the check first (S), then ignore files".to_string();
+            return None;
+        }
+        if check.damaged.is_empty() {
+            return None;
+        }
+        let files: Vec<PathBuf> = if all {
+            check.damaged.drain(..).map(|d| d.path).collect()
+        } else if check.selected < check.damaged.len() {
+            vec![check.damaged.remove(check.selected).path]
+        } else {
+            return None;
+        };
+        check.selected = check.selected.min(check.damaged.len().saturating_sub(1));
+        check.ignored += files.len();
+        Some(Action::IgnoreDamaged { files, ignored: true })
     }
 
     /// Start looking for damaged files, or stop when that is going on already.
@@ -1106,6 +1189,8 @@ impl App {
             loading: true,
             problem: String::new(),
             finding: None,
+            whole_albums: false,
+            from_file: None,
         });
         self.open(Window::Songs);
         Some(action)
@@ -1128,13 +1213,15 @@ impl App {
             loading: true,
             problem: String::new(),
             finding: None,
+            whole_albums: false,
+            from_file: None,
         });
         self.open(Window::Songs);
         Some(action)
     }
 
-    /// Get the whole albums of the ticked songs of a playlist, once they are found.
-    fn find_albums(&mut self) -> Option<Action> {
+    /// Find the ticked songs of a playlist on Apple Music, to get them or their whole albums.
+    fn find_albums(&mut self, whole: bool) -> Option<Action> {
         let picker = self.picker.as_mut().filter(|_| self.windows.last() == Some(&Window::Songs))?;
         if !picker.is_playlist() {
             self.notice = "Ctrl+W gets the albums of songs in a playlist".to_string();
@@ -1143,15 +1230,148 @@ impl App {
         if picker.loading || picker.finding.is_some() {
             return None;
         }
-        let ticked = picker.songs.iter().zip(&picker.ticked).filter(|(_, ticked)| **ticked);
-        let songs: Vec<(String, String)> = ticked.map(|(song, _)| (song.name.clone(), song.artist.clone())).collect();
+        let albums = picker.from_file.as_deref().unwrap_or_default();
+        let ticked = picker.songs.iter().enumerate().filter(|(i, _)| picker.ticked.get(*i) == Some(&true));
+        let songs: Vec<Wanted> = ticked
+            .map(|(i, song)| Wanted {
+                name: song.name.clone(),
+                artist: song.artist.clone(),
+                album: albums.get(i).cloned().unwrap_or_default(),
+            })
+            .collect();
         if songs.is_empty() {
-            picker.problem = "Tick the songs whose albums you want".to_string();
+            picker.problem = if whole { "Tick the songs whose albums you want" } else { "Tick at least one song" }.to_string();
             return None;
         }
         picker.finding = Some((0, songs.len()));
+        picker.whole_albums = whole;
         self.request += 1;
-        Some(Action::FindAlbums { request: self.request, songs, storefront: self.storefront.clone() })
+        Some(Action::FindAlbums { request: self.request, songs, storefront: self.storefront.clone(), whole })
+    }
+
+    /// Get songs found on Apple Music, one download per album.
+    fn queue_found(&mut self, found: Vec<(Item, String)>, missing: usize) {
+        let start = self.jobs.len();
+        let mut albums: Vec<(Item, Vec<String>)> = Vec::new();
+        for (album, song) in found {
+            match albums.iter_mut().find(|(a, _)| a.album_id == album.album_id) {
+                Some((_, songs)) if songs.contains(&song) => {}
+                Some((_, songs)) => songs.push(song),
+                None => albums.push((album, vec![song])),
+            }
+        }
+        if albums.is_empty() {
+            self.notice = "Found none of the songs on Apple Music (Ctrl+L)".to_string();
+            return;
+        }
+        let mut added = 0;
+        for (album, songs) in albums {
+            let Ok(link) = link::parse(&album.url, &self.storefront) else { continue };
+            let plural = if songs.len() == 1 { "" } else { "s" };
+            let title = format!("{}{PICKED_MARK}{} song{plural}", album.name, songs.len());
+            added += self.add_jobs(&title, &link, &songs);
+        }
+        self.notice = added_notice(added);
+        if missing > 0 {
+            self.notice = format!("{}, {missing} songs not found (Ctrl+L)", self.notice);
+        }
+        self.warn_atmos_only(start);
+        self.warn_big_batch(start);
+    }
+
+    /// List the playlists of an exported library, or say why it can't be read.
+    fn library_playlists(&mut self, result: Result<Vec<Playlist>, String>) {
+        match result {
+            Ok(playlists) if playlists.is_empty() => {
+                self.import_error = "That library has no playlists of your own".to_string();
+            }
+            Ok(playlists) => {
+                self.import_error.clear();
+                self.windows.retain(|w| *w != Window::Import);
+                self.my_playlists = MyPlaylists { playlists, ..MyPlaylists::default() };
+                self.open(Window::MyPlaylists);
+            }
+            Err(e) => self.import_error = e,
+        }
+    }
+
+    fn my_playlists_key(&mut self, key: KeyEvent) {
+        let mine = &mut self.my_playlists;
+        let count = mine.listed().len();
+        let step = |by: isize| (mine.selected as isize + by).clamp(0, count.saturating_sub(1) as isize) as usize;
+        match key.code {
+            KeyCode::Up => mine.selected = step(-1),
+            KeyCode::Down => mine.selected = step(1),
+            KeyCode::PageUp => mine.selected = step(-10),
+            KeyCode::PageDown => mine.selected = step(10),
+            KeyCode::Home => mine.selected = 0,
+            KeyCode::End => mine.selected = count.saturating_sub(1),
+            KeyCode::Char(c) => {
+                mine.filter.push(c);
+                mine.selected = 0;
+            }
+            KeyCode::Backspace => {
+                mine.filter.pop();
+                mine.selected = 0;
+            }
+            KeyCode::Esc if !mine.filter.is_empty() => {
+                mine.filter.clear();
+                mine.selected = 0;
+            }
+            KeyCode::Esc => drop(self.windows.pop()),
+            KeyCode::Enter => {
+                if let Some(index) = mine.listed().get(mine.selected).copied() {
+                    self.open_file_playlist(index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How many songs of a playlist from an exported library are in the library here.
+    pub fn owned_of(&self, playlist: &Playlist) -> usize {
+        playlist.tracks.iter().filter(|t| self.library.song(0, &t.artist, &t.name).any()).count()
+    }
+
+    /// Choose songs from a playlist of an exported library.
+    fn open_file_playlist(&mut self, index: usize) {
+        let Some(playlist) = self.my_playlists.playlists.get(index) else { return };
+        self.notice.clear();
+        self.request += 1;
+        let songs: Vec<Track> = playlist
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, track)| {
+                let seconds = track.length.unwrap_or(0) / 1000;
+                Track {
+                    id: (i + 1).to_string(),
+                    number: i as u32 + 1,
+                    name: track.name.clone(),
+                    artist: track.artist.clone(),
+                    length: if seconds > 0 { format!("{}:{:02}", seconds / 60, seconds % 60) } else { String::new() },
+                    ..Track::default()
+                }
+            })
+            .collect();
+        let have = songs.iter().map(|song| self.library.song(0, &song.artist, &song.name)).collect();
+        let name = playlist.name.clone();
+        let link = Link { url: String::new(), kind: "playlist", id: String::new(), storefront: self.storefront.clone() };
+        self.picker = Some(SongPicker {
+            album: Item { kind: Kind::Album, title: name.clone(), name, ..Item::default() },
+            link,
+            songs,
+            ticked: Vec::new(),
+            have,
+            selected: 0,
+            loading: false,
+            problem: String::new(),
+            finding: None,
+            whole_albums: false,
+            from_file: Some(playlist.tracks.iter().map(|t| t.album.clone()).collect()),
+        });
+        self.open(Window::Songs);
+        self.tick_missing();
     }
 
     fn tick_songs(&mut self, key: KeyCode) {
@@ -1413,7 +1633,7 @@ impl App {
             && self
                 .library
                 .songs_called(&item.artist, &item.title)
-                .any(|song| song.album == item.album && self.file_check.is_damaged(&song.path))
+                .any(|song| song.album_name() == item.album && self.file_check.is_damaged(&song.path))
     }
 
     /// Matches from the library, to list before Apple's results.
@@ -1442,10 +1662,10 @@ impl App {
         let songs = songs.into_iter().map(|song| Item {
             kind: Kind::LibrarySong,
             name: song.title.clone(),
-            detail: format!("{} · {}", song.artist, song.album),
+            detail: format!("{} · {}", song.artist, song.album_name()),
             title: song.title.clone(),
             artist: song.artist.clone(),
-            album: song.album.clone(),
+            album: song.album_name().to_string(),
             album_id: song.album_id,
             file: song.path.display().to_string(),
             ..Item::default()
@@ -1523,6 +1743,9 @@ impl App {
                     self.download_again(&records);
                 }
                 return None;
+            }
+            Some(Window::Songs) if self.picker.as_ref().is_some_and(|p| p.from_file.is_some()) => {
+                return self.find_albums(false);
             }
             Some(Window::Songs) => {
                 self.queue_picked();
@@ -2138,7 +2361,8 @@ impl App {
                     picker.finding = Some((done, total));
                 }
             }
-            Update::Albums { request, albums, missing, errors } => {
+            Update::LibraryPlaylists(result) => self.library_playlists(result),
+            Update::Albums { request, found, missing, errors } => {
                 if request != self.request || self.picker.as_ref().is_none_or(|p| p.finding.is_none()) {
                     return;
                 }
@@ -2148,10 +2372,13 @@ impl App {
                 for song in &missing {
                     push_line(&mut self.output, format!("Playlist: found no album for {song}"));
                 }
-                self.picker = None;
+                let whole = self.picker.take().is_some_and(|p| p.whole_albums);
                 self.windows.retain(|w| *w != Window::Songs);
+                if !whole {
+                    return self.queue_found(found, missing.len());
+                }
                 // Songs from the same album find it again.
-                let mut albums = albums;
+                let mut albums: Vec<Item> = found.into_iter().map(|(album, _)| album).collect();
                 let mut seen = std::collections::HashSet::new();
                 albums.retain(|album| seen.insert(album.album_id));
                 if albums.is_empty() {
@@ -2908,6 +3135,32 @@ pub mod tests {
     }
 
     #[test]
+    fn ignoring_files_that_play_fine() {
+        let mut app = new_app();
+        let problem = Problem::Short { decoded: 30.0, stated: 200.0 };
+        let damaged = ["/a", "/b", "/c"].map(|path| Damaged { path: path.into(), problem: problem.clone() });
+        app.file_check.set_known(3, damaged.to_vec());
+        ctrl(&mut app, 'e');
+        assert_eq!(press(&mut app, KeyCode::Char('u')), None, "nothing ignored yet");
+        press(&mut app, KeyCode::Down);
+        let action = press(&mut app, KeyCode::Char('i'));
+        assert_eq!(action, Some(Action::IgnoreDamaged { files: vec!["/b".into()], ignored: true }));
+        assert_eq!((app.file_check.damaged.len(), app.file_check.ignored, app.file_check.selected), (2, 1, 1));
+        let action = press(&mut app, KeyCode::Char('I'));
+        assert_eq!(action, Some(Action::IgnoreDamaged { files: vec!["/a".into(), "/c".into()], ignored: true }));
+        assert!(app.file_check.damaged.is_empty());
+        assert_eq!(press(&mut app, KeyCode::Char('i')), None, "none left");
+        assert_eq!(press(&mut app, KeyCode::Char('I')), None, "none left");
+        let action = press(&mut app, KeyCode::Char('u'));
+        assert_eq!(action, Some(Action::IgnoreDamaged { files: vec![], ignored: false }));
+
+        app.file_check.running = Some((1, 9));
+        app.file_check.damaged = damaged.to_vec();
+        assert_eq!(press(&mut app, KeyCode::Char('i')), None, "not while checking");
+        assert!(app.file_check.error.contains("Stop the check"));
+    }
+
+    #[test]
     fn downloading_damaged_files_again() {
         let mut app = new_app();
         let songs = vec![library::tests::song("One", "Album", 7, false), library::tests::song("Two", "Album", 7, false)];
@@ -2969,6 +3222,9 @@ pub mod tests {
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Up);
+        assert_eq!(app.form.as_ref().unwrap().focus, SettingsForm::ATMOS_ALBUM);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Up);
         assert_eq!(app.form.as_ref().unwrap().focus, SettingsForm::PARALLEL);
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Up);
@@ -2981,11 +3237,12 @@ pub mod tests {
             convert: Convert::Flac,
             keep_original: true,
             parallel: false,
+            atmos_album: false,
             ..Settings::default()
         };
         let action = press(&mut app, KeyCode::Enter);
         assert_eq!(action, Some(Action::SaveSettings { folders: None, settings: expected }));
-        for _ in 0..5 {
+        for _ in 0..6 {
             press(&mut app, KeyCode::Down);
         }
         assert_eq!(app.form.as_ref().unwrap().focus, 0, "round to the first folder");
@@ -3314,8 +3571,9 @@ pub mod tests {
         assert_eq!(action, None);
         open_playlist(&mut app);
         press(&mut app, KeyCode::Char(' '));
-        let Some(Action::FindAlbums { request, songs, .. }) = ctrl(&mut app, 'w') else { panic!() };
-        assert_eq!(songs, [("Two".to_string(), "B".to_string()), ("Three".into(), "A".into())]);
+        let Some(Action::FindAlbums { request, songs, whole: true, .. }) = ctrl(&mut app, 'w') else { panic!() };
+        let wanted = |name: &str, artist: &str| Wanted { name: name.into(), artist: artist.into(), album: String::new() };
+        assert_eq!(songs, [wanted("Two", "B"), wanted("Three", "A")]);
         assert_eq!(ctrl(&mut app, 'w'), None, "once at a time");
         press(&mut app, KeyCode::Enter);
         assert!(app.jobs.is_empty(), "not while finding");
@@ -3323,8 +3581,8 @@ pub mod tests {
         assert_eq!(app.picker.as_ref().unwrap().finding, Some((1, 2)));
 
         let album = |number| item(Kind::Album, &format!("Album {number}"), number);
-        let albums = vec![album(77), album(77), album(88)];
-        app.update(Update::Albums { request, albums, missing: vec!["Gone by C".into()], errors: vec![] });
+        let found = vec![(album(77), "1".into()), (album(77), "2".into()), (album(88), "3".into())];
+        app.update(Update::Albums { request, found, missing: vec!["Gone by C".into()], errors: vec![] });
         let titles: Vec<&str> = app.jobs.iter().map(|j| j.title.as_str()).collect();
         assert_eq!(titles, ["Album 77", "Album 88"], "each album once: {}", app.notice);
         assert!(app.picker.is_none() && app.window().is_none());
@@ -3335,6 +3593,62 @@ pub mod tests {
         ctrl(&mut app, 'w');
         assert_eq!(press(&mut app, KeyCode::Esc), Some(Action::CancelAlbums));
         assert_eq!(app.window(), None);
+    }
+
+    #[test]
+    fn playlists_from_an_exported_library() {
+        use crate::apple_library::Track as FileTrack;
+        let mut app = new_app();
+        app.library = Arc::new(Library::new(vec![crate::library::tests::song("Have", "Album", 22, false)]));
+        let track = |name: &str, album: &str| FileTrack {
+            name: name.into(),
+            artist: "Artist".into(),
+            album: album.into(),
+            length: Some(61_000),
+        };
+        let playlists = vec![
+            Playlist { name: "Road trip".into(), tracks: vec![track("Have", "Album"), track("New", "Other"), track("Too", "Other")] },
+            Playlist { name: "Gym".into(), tracks: vec![track("Have", "Album")] },
+        ];
+        ctrl(&mut app, 'f');
+        app.update(Update::LibraryPlaylists(Ok(Vec::new())));
+        assert_eq!((app.window(), app.import_error.as_str()), (Some(Window::Import), "That library has no playlists of your own"));
+        app.update(Update::LibraryPlaylists(Ok(playlists)));
+        assert_eq!(app.windows(), [Window::MyPlaylists]);
+        assert_eq!(app.owned_of(&app.my_playlists.playlists[0]), 1);
+
+        type_text(&mut app, "gym");
+        assert_eq!(app.my_playlists.listed(), [1]);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.my_playlists.filter.as_str(), app.window()), ("", Some(Window::MyPlaylists)), "Esc clears the filter first");
+        press(&mut app, KeyCode::Enter);
+        let picker = app.picker.as_ref().unwrap();
+        assert_eq!((picker.album.name.as_str(), picker.songs[0].length.as_str()), ("Road trip", "1:01"));
+        assert_eq!(picker.ticked, [false, true, true], "songs you have aren't ticked");
+
+        let Some(Action::FindAlbums { request, songs, whole: false, .. }) = press(&mut app, KeyCode::Enter) else { panic!() };
+        assert_eq!(songs[0], Wanted { name: "New".into(), artist: "Artist".into(), album: "Other".into() });
+        assert_eq!(songs.len(), 2);
+        let album = |number| item(Kind::Album, &format!("Album {number}"), number);
+        let found = vec![(album(77), "7".into()), (album(88), "8".into()), (album(77), "9".into()), (album(77), "9".into())];
+        app.update(Update::Albums { request, found, missing: vec!["Gone by C".into()], errors: vec![] });
+        let jobs: Vec<(&str, &str, Vec<String>)> =
+            app.jobs.iter().map(|j| (j.title.as_str(), j.url.as_str(), j.picked.clone())).collect();
+        assert_eq!(
+            jobs,
+            [
+                ("Album 77 · 2 songs", "https://music.apple.com/us/album/77", vec!["7".to_string(), "9".into()]),
+                ("Album 88 · 1 song", "https://music.apple.com/us/album/88", vec!["8".to_string()]),
+            ]
+        );
+        assert!(app.notice.contains("1 songs not found"), "{}", app.notice);
+        assert!(app.windows().starts_with(&[Window::MyPlaylists]), "back to the playlists: {:?}", app.windows());
+
+        // Ctrl+W still gets whole albums.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
+        assert!(matches!(ctrl(&mut app, 'w'), Some(Action::FindAlbums { whole: true, .. })));
     }
 
     #[test]

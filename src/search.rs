@@ -281,18 +281,19 @@ fn sort_songs(mut entries: Vec<Entry>) -> Vec<Track> {
     songs.collect()
 }
 
-/// The album a song is on, found by its name and artist, as with songs from a playlist.
-pub fn song_album(name: &str, artist: &str, storefront: &str) -> Result<Option<Item>, String> {
+/// A song found by its name and artist, as with songs from a playlist: its album, and Apple's id
+/// of the song. If the album's name is known, that album is preferred.
+pub fn find_song(name: &str, artist: &str, album: &str, storefront: &str) -> Result<Option<(Item, String)>, String> {
     let term = format!("{name} {artist}");
     let query = [("term", term.as_str()), ("country", storefront), ("media", "music"), ("entity", "song"), ("limit", "10")];
-    Ok(pick_album(get("search", &query)?, name, artist))
+    Ok(pick_album(get("search", &query)?, name, artist, album))
 }
 
-/// The album of the song with this name, preferring the same artist and leaving out
-/// collections of other people's songs.
-fn pick_album(entries: Vec<Entry>, name: &str, artist: &str) -> Option<Item> {
+/// The album of the song with this name, and the song's id, preferring the same artist and
+/// leaving out collections of other people's songs, unless that is the album asked for.
+fn pick_album(entries: Vec<Entry>, name: &str, artist: &str, album: &str) -> Option<(Item, String)> {
     let plain = crate::library::plain;
-    let name = plain(name);
+    let (name, album) = (plain(name), plain(album));
     // "A & B" is also found as A's song, or B's.
     let artists: Vec<String> =
         std::iter::once(artist).chain(artist.split(['&', ','])).map(plain).filter(|a| !a.is_empty()).collect();
@@ -301,12 +302,18 @@ fn pick_album(entries: Vec<Entry>, name: &str, artist: &str) -> Option<Item> {
         let album_artist = plain(&e.collection_artist_name);
         album_artist.is_empty() || artists.contains(&album_artist)
     };
-    let songs: Vec<Entry> = entries
+    let on_album = |e: &Entry| !album.is_empty() && plain(&e.collection_name) == album;
+    let mut songs: Vec<Entry> = entries
         .into_iter()
-        .filter(|e| e.wrapper_type == "track" && plain(&e.track_name) == name && is_theirs(e))
+        .filter(|e| e.wrapper_type == "track" && plain(&e.track_name) == name && (is_theirs(e) || on_album(e)))
         .collect();
-    let at = artists.iter().find_map(|artist| songs.iter().position(|e| plain(&e.artist_name) == *artist))?;
-    let found = songs.into_iter().nth(at)?;
+    let by = |artist: &String| -> Vec<usize> {
+        (0..songs.len()).filter(|at| plain(&songs[*at].artist_name) == *artist).collect()
+    };
+    let theirs = artists.iter().map(by).find(|found| !found.is_empty())?;
+    let at = theirs.iter().copied().find(|at| on_album(&songs[*at])).or_else(|| theirs.iter().copied().find(|at| is_theirs(&songs[*at])))?;
+    let found = songs.swap_remove(at);
+    let song_id = found.track_id.to_string();
     let url = found.collection_view_url.split('?').next().unwrap_or_default().to_string();
     let album = Entry {
         wrapper_type: "collection".to_string(),
@@ -321,7 +328,7 @@ fn pick_album(entries: Vec<Entry>, name: &str, artist: &str) -> Option<Item> {
         artwork_url100: found.artwork_url100,
         ..Entry::default()
     };
-    album.into_item()
+    Some((album.into_item()?, song_id))
 }
 
 /// Download a cover. Only from Apple's image servers, and only if it's a sensible size.
@@ -417,13 +424,26 @@ mod tests {
                 {"wrapperType":"track","trackName":"Hit","artistName":"A","collectionArtistName":"Various Artists","collectionName":"Now 100","collectionId":4,"collectionViewUrl":"https://music.apple.com/us/album/now/4?i=40"},
                 {"wrapperType":"track","trackName":"Hit (Live)","artistName":"A","collectionName":"Live","collectionId":6,"collectionViewUrl":"https://music.apple.com/us/album/live/6?i=60"},
                 {"wrapperType":"track","trackName":"Hit","artistName":"A","collectionName":"Album","collectionId":7,"trackCount":9,"collectionViewUrl":"https://music.apple.com/us/album/album/7?i=70&uo=4"}]}"#;
-            pick_album(entries(json), name, artist).map(|item| (item.kind, item.title, item.album_id, item.url))
+            pick_album(entries(json), name, artist, "").map(|(item, _)| (item.kind, item.title, item.album_id, item.url))
         };
         let album = (Kind::Album, "Album".to_string(), 7, "https://music.apple.com/us/album/album/7".to_string());
         assert_eq!(found("hit", "A"), Some(album.clone()));
         assert_eq!(found("Hit", "A & B"), Some(album), "one of several artists");
         assert_eq!(found("Miss", "A"), None);
         assert_eq!(found("Hit", "Nobody"), None);
+    }
+
+    #[test]
+    fn songs_on_the_album_asked_for() {
+        let json = r#"{"results":[
+            {"wrapperType":"track","trackName":"Hit","artistName":"A","trackId":70,"collectionName":"Album","collectionId":7,"collectionViewUrl":"https://music.apple.com/us/album/album/7?i=70"},
+            {"wrapperType":"track","trackName":"Hit","artistName":"A","trackId":80,"collectionName":"Best Of","collectionId":8,"collectionViewUrl":"https://music.apple.com/us/album/best/8?i=80"},
+            {"wrapperType":"track","trackName":"Hit","artistName":"A","trackId":40,"collectionArtistName":"Various Artists","collectionName":"Now 100","collectionId":4,"collectionViewUrl":"https://music.apple.com/us/album/now/4?i=40"}]}"#;
+        let found = |album| pick_album(entries(json), "Hit", "A", album).map(|(item, id)| (item.album_id, id));
+        assert_eq!(found(""), Some((7, "70".to_string())));
+        assert_eq!(found("Best Of"), Some((8, "80".to_string())));
+        assert_eq!(found("Now 100"), Some((4, "40".to_string())), "a compilation, when that's the one");
+        assert_eq!(found("Gone"), Some((7, "70".to_string())), "another album of theirs if that one isn't there");
     }
 
     #[test]

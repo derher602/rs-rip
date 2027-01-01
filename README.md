@@ -64,13 +64,13 @@ ones hide some parts, and the top bar says so.
 | Ctrl+W | Choosing songs from a playlist: get the whole albums of the ticked songs |
 | Esc | Back (in results, unmarks everything first) |
 | Ctrl+A | On an artist's page: choose to get all albums, singles and EPs |
-| Ctrl+F | Download every link in a text file |
+| Ctrl+F | Download every link in a text file, or choose from the playlists in an exported `Library.xml` |
 | Ctrl+T | Also get in Atmos what was just queued in Lossless |
 | Ctrl+X | Cancel the highlighted download |
 | Enter | In the downloads window: download again, or retry a failed one |
 | Ctrl+R | Retry everything that failed, and look for Hiro again if it was missing |
 | Ctrl+D | Details of one download |
-| Ctrl+P | Settings: music folders, asking before pasted links, covers, parallel downloads, and converting |
+| Ctrl+P | Settings: music folders, asking before pasted links, covers, parallel downloads, naming Atmos albums, and converting |
 | Ctrl+S | Sign in |
 | Ctrl+L | Logs |
 | Ctrl+E | Damaged files, and checking for them |
@@ -109,6 +109,18 @@ rs-rip --help
   wasn't found are listed in the logs. Several links pasted at once are downloaded whole, as
   before.
 
+- **Your own playlists:** Hiro can only read what's in Apple's catalog, not your library, so
+  links such as `music.apple.com/library/playlist/p.…` don't work. There are two ways round it:
+  - In Apple Music, use Share Playlist > Copy Link and paste that link (it has `pl.u-` in it).
+    It works like any other playlist link above.
+  - Export your library (File > Library > Export Library in the Music app on a Mac, or in
+    iTunes on Windows) and open the `Library.xml` with Ctrl+F. It lists your playlists, with
+    how many of their songs you have. Type to find one, and Enter to choose its songs. Enter
+    then looks up each ticked song on Apple's public search, a few a minute, and downloads it
+    into its album's folder as usual. Ctrl+W gets the whole albums instead. Songs that aren't
+    on Apple Music, such as your own uploads, are listed in the logs. To get the playlists
+    themselves as files, see "Playlists for Navidrome" below.
+
 The download panels count what was added since the queue was last empty, and what's running
 and waiting, as in "2 of 5 done · 2 running · 1 waiting".
 
@@ -145,6 +157,13 @@ time, while nothing is downloading.
 - Atmos files only play on Apple devices and some TVs and receivers; most other players, cars
   and Android phones can't play them properly. The first time in a session that you download
   only Atmos, the app says so, and `L` adds the same in Lossless. `N` stops it from asking again.
+- Atmos songs are tagged with the album "Album (Atmos)", and the same for the name it's sorted by,
+  so that players such as Navidrome don't mix them with the lossless album, whose tags are
+  otherwise the same. Only the tags change, in the room Hiro leaves after them: the audio isn't
+  touched. Atmos songs you had from before get the same once, in the background after the app
+  starts (the logs, Ctrl+L, say how many). The library still sees them as the same album. To
+  turn it off, untick "Name Atmos albums" in the settings (Ctrl+P). Songs that were renamed
+  already stay as they are.
 
 ## Your library
 
@@ -204,6 +223,13 @@ nothing is changed, deleted or downloaded unless you ask for it.
   that was stopped, or cut off by quitting, carries on where it was.
 - "Cut short" means the audio ends early. "4 errors, first at 0:54" means it plays to the end, but
   with bad spots, which may be inaudible or may make a player skip the song.
+- "invalid element channel count" usually comes from a fault in how Apple packaged the song: a
+  frame is missing a few bytes, and a strict decoder drops about a tenth of a second there. Most
+  players play through it. Hiro repairs this in new downloads.
+- If a song plays fine to you, `I` in Ctrl+E stops listing it, and `Shift+I` does so for all of
+  them. It also stops counting as damaged for `--export-damaged`, `--skip-damaged` and
+  `--redownload-damaged`. If the file changes, it's checked and listed again. `U` lists all of
+  them again.
 - The main page counts damaged songs, and library matches show a yellow `!` beside them in windows
   wide enough for the `✓` marks. They still count as songs you have.
 - While downloads run, it checks one file at a time instead of four.

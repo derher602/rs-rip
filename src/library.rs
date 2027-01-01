@@ -142,9 +142,9 @@ impl Library {
                 library.by_album_id.entry(song.album_id).or_default().push(i);
                 library.by_album_title.entry((song.album_id, plain(&song.title))).or_default().push(i);
             }
-            library.by_album_name.entry((album_artist.clone(), plain(&song.album))).or_default().push(i);
+            library.by_album_name.entry((album_artist.clone(), plain(song.album_name()))).or_default().push(i);
             library.by_artist_title.entry((plain(&song.artist), plain(&song.title))).or_default().push(i);
-            albums.insert((album_artist.clone(), plain(&song.album)));
+            albums.insert((album_artist.clone(), plain(song.album_name())));
             artists.insert(album_artist);
             library.stats.bytes += song.size;
         }
@@ -231,16 +231,16 @@ impl Library {
         let mut albums: Vec<AlbumHit> = Vec::new();
         let mut seen = HashSet::new();
         for song in &self.songs {
-            let key = (plain(song.album_artist()), plain(&song.album));
-            if seen.contains(&key) || !matches(&[&song.album, song.album_artist()]) {
+            let key = (plain(song.album_artist()), plain(song.album_name()));
+            if seen.contains(&key) || !matches(&[song.album_name(), song.album_artist()]) {
                 continue;
             }
             seen.insert(key);
             albums.push(AlbumHit {
-                name: song.album.clone(),
+                name: song.album_name().to_string(),
                 artist: song.album_artist().to_string(),
                 album_id: song.album_id,
-                songs: self.album(song.album_id, song.album_artist(), &song.album),
+                songs: self.album(song.album_id, song.album_artist(), song.album_name()),
                 folder: song.path.parent().map(Path::to_path_buf).unwrap_or_default(),
             });
             if albums.len() == MAX_ALBUM_HITS {
@@ -250,8 +250,8 @@ impl Library {
         let mut songs: Vec<&Song> = Vec::new();
         let mut seen = HashSet::new();
         for song in &self.songs {
-            let key = (plain(&song.artist), plain(&song.title), plain(&song.album));
-            if matches(&[&song.title, &song.artist, &song.album]) && seen.insert(key) {
+            let key = (plain(&song.artist), plain(&song.title), plain(song.album_name()));
+            if matches(&[&song.title, &song.artist, song.album_name()]) && seen.insert(key) {
                 songs.push(song);
                 if songs.len() == MAX_SONG_HITS {
                     break;
@@ -274,6 +274,11 @@ impl Song {
 
     pub fn album_artist(&self) -> &str {
         if self.album_artist.is_empty() { &self.artist } else { &self.album_artist }
+    }
+
+    /// The album, without the mark that tells players its Atmos version from the lossless one.
+    pub fn album_name(&self) -> &str {
+        if self.atmos { crate::tags::unmarked(&self.album) } else { &self.album }
     }
 }
 
@@ -736,6 +741,16 @@ pub mod tests {
         let (again, _) = scan(&folders, &old, |_| {});
         assert!(again.iter().all(|s| s.title == "Remembered"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atmos_albums_are_the_same_album() {
+        let library = Library::new(vec![song("One", "Old", 0, false), song("One", "Old (Atmos)", 0, true)]);
+        assert_eq!(library.album(0, "Artist", "Old"), AlbumHave { lossless: 1, atmos: 1, aac: 0 });
+        let (albums, _) = library.search("old");
+        assert_eq!(albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Old"], "listed once");
+        // A lossless album may really be called that.
+        assert_eq!(song("One", "Live (Atmos)", 0, false).album_name(), "Live (Atmos)");
     }
 
     #[test]

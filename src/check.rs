@@ -72,6 +72,16 @@ struct Checked {
     #[serde(flatten)]
     stamp: Stamp,
     problem: Option<Problem>,
+    /// Said to play fine, so not listed as damaged, until the file changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ignored: bool,
+}
+
+impl Checked {
+    /// Whether the file is damaged as it is now, and that wasn't waved through.
+    fn damaged_now(&self, path: &Path) -> bool {
+        self.problem.is_some() && !self.ignored && Stamp::of(path) == Some(self.stamp)
+    }
 }
 
 /// A file with a problem.
@@ -117,11 +127,22 @@ impl Checks {
         self.files.get(&key(path)?).filter(|checked| Stamp::of(path) == Some(checked.stamp))
     }
 
-    fn insert(&mut self, path: &Path, stamp: Stamp, problem: Option<Problem>) {
-        if let Some(name) = key(path) {
-            self.files.insert(name.clone(), Checked { stamp, problem });
-            self.fresh.insert(name);
-        }
+    /// Returns whether the result is to be shown: not if the file was said to play fine.
+    fn insert(&mut self, path: &Path, stamp: Stamp, problem: Option<Problem>) -> bool {
+        let Some(name) = key(path) else { return true };
+        // Checking an unchanged file again doesn't undo that.
+        let ignored = problem.is_some() && self.files.get(&name).is_some_and(|c| c.ignored && c.stamp == stamp);
+        self.files.insert(name.clone(), Checked { stamp, problem, ignored });
+        self.fresh.insert(name);
+        !ignored
+    }
+
+    /// How many damaged files in these folders were said to play fine.
+    pub fn ignored(&self, folders: &[PathBuf]) -> usize {
+        let real: Vec<PathBuf> = folders.iter().filter_map(|f| f.canonicalize().ok()).collect();
+        let inside = |name: &str| real.iter().any(|folder| Path::new(name).starts_with(folder));
+        let ignored = self.files.iter().filter(|(name, c)| c.ignored && inside(name));
+        ignored.filter(|(name, c)| Stamp::of(Path::new(name)) == Some(c.stamp)).count()
     }
 
     /// How many files in these folders were checked, and the damaged ones that didn't change
@@ -134,7 +155,7 @@ impl Checks {
             let Some((folder, rest)) = inside else { continue };
             count += 1;
             if let Some(problem) = &checked.problem
-                && Stamp::of(Path::new(name)) == Some(checked.stamp)
+                && checked.damaged_now(Path::new(name))
             {
                 // Joining nothing would add a slash to a file.
                 let path = if rest.as_os_str().is_empty() { folder.to_path_buf() } else { folder.join(rest) };
@@ -144,6 +165,45 @@ impl Checks {
         damaged.sort_by(|a, b| a.path.cmp(&b.path));
         (count, damaged)
     }
+}
+
+/// Keep the results for files whose tags were changed, which leaves their audio as it was. Each is
+/// given as it was before: path, size and seconds since 1970.
+pub fn restamp(checks: &Path, changed: &[(PathBuf, u64, u64)]) -> Result<(), String> {
+    let mut saved = Checks::load(checks)?;
+    for (file, size, modified) in changed {
+        let (Some(name), Some(now)) = (key(file), Stamp::of(file)) else { continue };
+        if let Some(checked) = saved.files.get_mut(&name)
+            && checked.stamp == (Stamp { size: *size, modified: *modified })
+        {
+            checked.stamp = now;
+            saved.fresh.insert(name);
+        }
+    }
+    if saved.fresh.is_empty() {
+        return Ok(());
+    }
+    saved.save(checks)
+}
+
+/// Say that damaged files play fine after all, so they aren't listed, or with `ignored` false,
+/// list again every one in these places that was. Returns how many changed.
+pub fn set_ignored(checks: &Path, places: &[PathBuf], ignored: bool) -> Result<usize, String> {
+    let mut saved = Checks::load(checks)?;
+    let places: Vec<PathBuf> = places.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let mut changed = 0;
+    for (name, checked) in saved.files.iter_mut() {
+        let wanted = places.iter().any(|place| Path::new(name).starts_with(place));
+        if wanted && checked.problem.is_some() && checked.ignored != ignored {
+            checked.ignored = ignored;
+            saved.fresh.insert(name.clone());
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        saved.save(checks)?;
+    }
+    Ok(changed)
 }
 
 fn key(path: &Path) -> Option<String> {
@@ -229,9 +289,8 @@ pub fn run(request: &Request, mut progress: impl FnMut(Progress)) -> Result<(), 
     let mut saved_at = Instant::now();
     let mut result = Ok(());
     decode_all(&pending, request, |path, stamp, problem| {
-        if let Some(stamp) = stamp {
-            checks.insert(path, stamp, problem.clone());
-        }
+        let shown = stamp.is_none_or(|stamp| checks.insert(path, stamp, problem.clone()));
+        let problem = problem.filter(|_| shown);
         progress(Progress::Checked { path: path.to_path_buf(), problem });
         if saved_at.elapsed() > SAVE_EVERY {
             result = checks.save(request.saved);
@@ -414,6 +473,77 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn files_that_play_fine() {
+        let dir = std::env::temp_dir().join(format!("rs-rip-ignore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (song, other, saved) = (dir.join("song.m4a"), dir.join("other.m4a"), dir.join("checks.json"));
+        let problem = || Some(Problem::Errors { count: 1, at: Some(86.0), first: "invalid element channel count".into() });
+        let mut checks = Checks::default();
+        for path in [&song, &other] {
+            fs::write(path, "audio").unwrap();
+            checks.insert(path, Stamp::of(path).unwrap(), problem());
+        }
+        checks.save(&saved).unwrap();
+        let listed = |what: &str| {
+            let checks = Checks::load(&saved).unwrap();
+            let names: Vec<String> = checks.within(std::slice::from_ref(&dir)).1.iter().map(|d| d.path.display().to_string()).collect();
+            (names.len(), checks.ignored(std::slice::from_ref(&dir)), what.to_string())
+        };
+
+        assert_eq!(set_ignored(&saved, std::slice::from_ref(&song), true), Ok(1));
+        let ignored = listed("ignored");
+        // Checking it again finds the same, and it stays ignored.
+        let mut again = Checks::load(&saved).unwrap();
+        let shown = again.insert(&song, Stamp::of(&song).unwrap(), problem());
+        again.save(&saved).unwrap();
+        let rechecked = listed("rechecked");
+        // A new file is damaged again until said otherwise.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(&song).unwrap().set_modified(later).unwrap();
+        let mut again = Checks::load(&saved).unwrap();
+        let shown_when_changed = again.insert(&song, Stamp::of(&song).unwrap(), problem());
+        again.save(&saved).unwrap();
+        let changed = listed("changed");
+        set_ignored(&saved, std::slice::from_ref(&dir), true).unwrap();
+        let all = listed("all");
+        assert_eq!(set_ignored(&saved, std::slice::from_ref(&dir), false), Ok(2));
+        let back = listed("listed again");
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(ignored, (1, 1, "ignored".into()));
+        assert!(!shown);
+        assert_eq!(rechecked, (1, 1, "rechecked".into()));
+        assert!(shown_when_changed);
+        assert_eq!(changed, (2, 0, "changed".into()));
+        assert_eq!(all, (0, 2, "all".into()));
+        assert_eq!(back, (2, 0, "listed again".into()));
+    }
+
+    #[test]
+    fn results_outlive_changed_tags() {
+        let dir = std::env::temp_dir().join(format!("rs-rip-restamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (song, saved) = (dir.join("song.m4a"), dir.join("checks.json"));
+        fs::write(&song, "audio").unwrap();
+        let before = Stamp::of(&song).unwrap();
+        let mut checks = Checks::default();
+        checks.insert(&song, before, Some(Problem::Unreadable("x".into())));
+        checks.save(&saved).unwrap();
+        // The tags change, and with them the time.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(&song).unwrap().set_modified(later).unwrap();
+        let damaged = |checks: &Checks| checks.within(std::slice::from_ref(&dir)).1.len();
+        let stale = damaged(&Checks::load(&saved).unwrap());
+        restamp(&saved, &[(song.clone(), before.size, before.modified)]).unwrap();
+        let kept = damaged(&Checks::load(&saved).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!((stale, kept), (0, 1));
     }
 
     #[test]
